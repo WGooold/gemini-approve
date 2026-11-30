@@ -182,6 +182,34 @@ struct Candidate {
     let label: String
     let window: String
     let hash: Int
+    /// 卡片级签名：窗口 + 按钮文案 + 祖先容器/标题的文字。
+    /// 用它做冷却键，重排版后同一张卡签名不变，避免重复按；
+    /// 不同卡片（命令/说明不同）签名不同，可以连续处理。
+    let signature: String
+}
+
+func cardSignature(_ el: AXUIElement, window: String, label: String) -> String {
+    var parts: [String] = [window, label]
+    var node: AXUIElement? = el
+    for _ in 0..<5 {
+        guard let current = node,
+              let raw = axCopy(current, kAXParentAttribute as String) else { break }
+        let parent = raw as! AXUIElement
+        node = parent
+        if let desc = axString(parent, kAXDescriptionAttribute as String) {
+            parts.append(String(desc.prefix(80)))
+        }
+        walk(parent, depth: 0, maxDepth: 2) { child, _ in
+            if axRole(child) == (kAXHeadingRole as String),
+               let title = axString(child, kAXDescriptionAttribute as String)
+                ?? axString(child, kAXTitleAttribute as String) {
+                parts.append(String(title.prefix(40)))
+                return false
+            }
+            return true
+        }
+    }
+    return parts.joined(separator: "|")
 }
 
 func collectCandidates(_ opts: Options, verbose: Bool) -> [Candidate] {
@@ -208,7 +236,8 @@ func collectCandidates(_ opts: Options, verbose: Bool) -> [Candidate] {
                 }
                 if let enabled = axCopy(node, kAXEnabledAttribute as String) as? Bool, enabled == false { return true }
                 result.append(Candidate(el: node, label: wanted, window: winTitle,
-                                        hash: Int(bitPattern: CFHash(node))))
+                                        hash: Int(bitPattern: CFHash(node)),
+                                        signature: cardSignature(node, window: winTitle, label: wanted)))
                 return true
             }
         }
@@ -288,30 +317,11 @@ func runWatch(_ opts: Options) {
         FileHandle.standardError.write("需要辅助功能权限：系统设置 > 隐私与安全性 > 辅助功能，为运行本程序的终端 / Agent 打开。\n".data(using: .utf8)!)
         exit(2)
     }
-    print("[\(stamp())] watch 启动 allow=\(opts.allowLabels) dry-run=\(opts.dryRun)")
-    var cooldown: [Int: Date] = [:]
-    let cooldownInterval = 60.0
-    var pressed = 0
+    print("[\(stamp())] watch 启动（纯轮询，无事件订阅）allow=\(opts.allowLabels) dry-run=\(opts.dryRun)")
+    let coord = Coordinator(opts)
     while true {
-        let cands = preferredOrder(opts, collectCandidates(opts, verbose: opts.verbose))
-        let now = Date()
-        var didPress = false
-        for cand in cands {
-            if let t = cooldown[cand.hash], now.timeIntervalSince(t) < cooldownInterval { continue }
-            if opts.dryRun {
-                print("[\(stamp())] would press 「\(cand.label)」 window=\(cand.window)")
-                cooldown[cand.hash] = now
-                didPress = true
-            } else if press(cand.el) {
-                print("[\(stamp())] pressed 「\(cand.label)」 window=\(cand.window)")
-                cooldown[cand.hash] = now
-                didPress = true
-                pressed += 1
-                if opts.once { exit(0) }
-                usleep(400_000)
-            }
-        }
-        if didPress && opts.once { exit(0) }
+        coord.scanAndPress(trigger: "poll")
+        coord.handleAttention()
         usleep(useconds_t(max(opts.intervalMs, 100) * 1000))
     }
 }
@@ -390,7 +400,8 @@ func composerHasDraft(_ opts: Options) -> Bool {
 final class Coordinator {
     let opts: Options
     var observer: AXObserver?
-    var cooldown: [Int: Date] = [:]
+    var pressed: [String: Date] = [:]
+    var failed: [String: Date] = [:]
     var pending = false
     var registered: Set<String> = []
 
@@ -456,31 +467,47 @@ final class Coordinator {
         }
     }
 
+    /// 每轮最多处理一张卡：按完立刻返回，由下一次事件/轮询接手下一张。
+    /// 这样每张卡都是对着"按下那一刻"的界面判断的，不会拿着过期的元素句柄空按。
     func scanAndPress(trigger: String) {
-        let cands = preferredOrder(opts, collectCandidates(opts, verbose: false))
         let now = Date()
-        for cand in cands {
-            if let t = cooldown[cand.hash], now.timeIntervalSince(t) < 60 { continue }
-            if opts.dryRun {
-                print("[\(stamp())] would press 「\(cand.label)」 trigger=\(trigger)")
-                cooldown[cand.hash] = now
-                if opts.once { exit(0) }
-            } else {
-                let wait = jitter(opts.pressDelay)
-                if opts.verbose { print("  [jitter] 等 \(String(format: "%.2f", wait))s 再按「\(cand.label)」") }
-                usleep(useconds_t(wait * 1_000_000))
-                let sent = press(cand.el)
-                cooldown[cand.hash] = now
-                usleep(250_000)
-                let stillThere = collectCandidates(opts, verbose: false).contains { $0.hash == cand.hash }
-                if sent || !stillThere {
-                    print("[\(stamp())] pressed 「\(cand.label)」 trigger=\(trigger)")
-                    if opts.once { exit(0) }
-                } else {
-                    print("[\(stamp())] press 未生效（按钮仍在）「\(cand.label)」")
-                    cooldown.removeValue(forKey: cand.hash)
-                }
-            }
+        let cands = preferredOrder(opts, collectCandidates(opts, verbose: false))
+        guard let cand = cands.first(where: { candidate in
+            if let t = pressed[candidate.signature], now.timeIntervalSince(t) < 60 { return false }
+            if let t = failed[candidate.signature], now.timeIntervalSince(t) < 8 { return false }
+            return true
+        }) else { return }
+
+        if opts.dryRun {
+            print("[\(stamp())] would press 「\(cand.label)」 trigger=\(trigger)（本轮仅此一张）")
+            pressed[cand.signature] = now
+            if opts.once { exit(0) }
+            return
+        }
+
+        let wait = jitter(opts.pressDelay)
+        if opts.verbose { print("  [jitter] 等 \(String(format: "%.2f", wait))s 再按「\(cand.label)」") }
+        usleep(useconds_t(wait * 1_000_000))
+
+        // 延迟期间界面可能已经变了，先确认这张卡还在
+        let fresh = preferredOrder(opts, collectCandidates(opts, verbose: false))
+            .first { $0.signature == cand.signature }
+        guard let target = fresh else {
+            if opts.verbose { print("  卡片已消失，跳过") }
+            pressed[cand.signature] = Date()
+            return
+        }
+
+        _ = press(target.el)
+        usleep(400_000)
+        let stillThere = collectCandidates(opts, verbose: false).contains { $0.signature == cand.signature }
+        if stillThere {
+            print("[\(stamp())] press 未生效（卡片仍在，8 秒后重试）「\(cand.label)」 trigger=\(trigger)")
+            failed[cand.signature] = Date()
+        } else {
+            print("[\(stamp())] pressed 「\(cand.label)」 trigger=\(trigger)")
+            pressed[cand.signature] = Date()
+            if opts.once { exit(0) }
         }
     }
 }
