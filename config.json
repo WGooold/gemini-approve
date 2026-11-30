@@ -44,16 +44,9 @@
     "需要注意",
     "Needs attention"
   ],
-  "composerHints": [
-    "接下来做什么？",
-    "Describe a task",
-    "Assign a task",
-    "What's next?",
-    "Ask Gemini"
-  ],
   "pressDelay": [
-    0.5,
-    2.2
+    0.4,
+    1.2
   ],
   "followDelay": [
     0.4,

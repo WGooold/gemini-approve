@@ -38,14 +38,12 @@ struct Options {
     var followCooldown = 120.0
     var followIdleBackoff = 600.0
     var attentionMarkers: [String] = []
-    var composerHints: [String] = []
     var windowlessRecovery = "hide"
-    var pressDelay: [Double] = [0.5, 2.2]
+    var pressDelay: [Double] = [0.4, 1.2]
     var followDelay: [Double] = [0.4, 1.2]
 }
 
 let defaultAttentionMarkers = ["需要注意", "Needs attention"]
-let defaultComposerHints = ["接下来做什么？", "Describe a task", "Assign a task", "What's next?", "Ask Gemini"]
 
 let defaultAllow = [
     "允许", "允许一次", "允许在此对话中使用", "始终允许",
@@ -94,7 +92,6 @@ func loadConfig(_ opts: inout Options) {
     if let v = obj["followCooldown"] as? Double { opts.followCooldown = v }
     if let v = obj["followIdleBackoff"] as? Double { opts.followIdleBackoff = v }
     if let v = obj["attentionMarkers"] as? [String], !v.isEmpty { opts.attentionMarkers = v }
-    if let v = obj["composerHints"] as? [String], !v.isEmpty { opts.composerHints = v }
     if let v = obj["windowlessRecovery"] as? String { opts.windowlessRecovery = v }
     if let v = obj["pressDelay"] as? [Double], v.count == 2 { opts.pressDelay = v }
     if let v = obj["followDelay"] as? [Double], v.count == 2 { opts.followDelay = v }
@@ -375,28 +372,6 @@ func collectSidebarRows(_ opts: Options, windowTitle: String) -> [SidebarRow] {
     return rows
 }
 
-func composerHasDraft(_ opts: Options) -> Bool {
-    var draft = false
-    for app in geminiApps() where !draft {
-        let axApp = AXUIElementCreateApplication(app.processIdentifier)
-        let windows = (axCopy(axApp, kAXWindowsAttribute as String) as? [AXUIElement]) ?? []
-        for win in windows where !draft {
-            walk(win, depth: 0, maxDepth: opts.maxDepth) { node, _ in
-                guard axRole(node) == (kAXTextAreaRole as String) else { return true }
-                let hint = axString(node, kAXDescriptionAttribute as String)
-                    ?? axString(node, kAXPlaceholderValueAttribute as String) ?? ""
-                guard opts.composerHints.contains(where: { hint.contains($0) }) else { return true }
-                if let value = axString(node, kAXValueAttribute as String), !value.isEmpty {
-                    draft = true
-                    return false
-                }
-                return true
-            }
-        }
-    }
-    return draft
-}
-
 // MARK: - 事件驱动（AXObserver）
 
 final class Coordinator {
@@ -440,11 +415,6 @@ final class Coordinator {
                 if idleUntil[row.id] != nil { return false }
                 return true
             }) else { continue }
-            if composerHasDraft(opts) {
-                print("[\(stamp())] skip follow \(target.id)：输入框有草稿")
-                followed[target.id] = Date()
-                continue
-            }
             print("[\(stamp())] follow → \(target.id)  \(String(target.text.prefix(40)))")
             if opts.dryRun {
                 followed[target.id] = Date()
@@ -465,7 +435,13 @@ final class Coordinator {
                 followed[target.id] = Date()
                 continue
             }
-            let acted = scanAndPress(trigger: "follow")
+            // 跳过去之后卡片通常还要几百毫秒才渲染出来；主动等它，别靠 5 秒轮询兜底
+            var acted = false
+            let deadline = Date().addingTimeInterval(4.0)
+            while Date() < deadline {
+                if scanAndPress(trigger: "follow") { acted = true; break }
+                usleep(150_000)
+            }
             if opts.switchBack, let origin, origin.id != target.id {
                 usleep(useconds_t(jitter(opts.followDelay) * 1_000_000))
                 _ = press(origin.el)
@@ -700,7 +676,6 @@ if opts.allowLabels.isEmpty { opts.allowLabels = defaultAllow }
 if opts.denyLabels.isEmpty { opts.denyLabels = defaultDeny }
 if opts.preferLabels.isEmpty { opts.preferLabels = defaultPrefer }
 if opts.attentionMarkers.isEmpty { opts.attentionMarkers = defaultAttentionMarkers }
-if opts.composerHints.isEmpty { opts.composerHints = defaultComposerHints }
 let args = Array(CommandLine.arguments.dropFirst())
 var i = 0
 while i < args.count {

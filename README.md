@@ -104,7 +104,7 @@ observe 启动 pid=12345 订阅=48 allow=["允许", "允许一次", ...]
 | `allowLabels` | 见上 | 允许按钮文案（完全匹配） |
 | `denyLabels` | 拒绝/删除/取消… | 命中即跳过，优先级高于 allow |
 | `preferLabels` | — | 多个可按时优先选哪个 |
-| `pressDelay` | `[0.5, 2.2]` | 按下前随机延迟（秒） |
+| `pressDelay` | `[0.4, 1.2]` | 按下前随机延迟（秒） |
 | `followDelay` | `[0.4, 1.2]` | 切会话/切回的随机间隔 |
 | `follow` | `true` | 是否允许自动切到“需要注意”的会话 |
 | `switchBack` | `true` | 按完是否切回你原来的会话 |
