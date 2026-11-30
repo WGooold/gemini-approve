@@ -10,12 +10,20 @@ LOG="$HOME/Library/Logs/gemini-approve.log"
 
 [ "$(uname -s)" = "Darwin" ] || { echo "只支持 macOS" >&2; exit 1; }
 [ "$(uname -m)" = "arm64" ] || { echo "只支持 Apple Silicon（arm64）" >&2; exit 1; }
-command -v swiftc >/dev/null || { echo "缺少 Xcode Command Line Tools：xcode-select --install" >&2; exit 1; }
 
-./build.sh
+# --prebuilt：用同目录下已编译好的 gemini-approve，不需要 Xcode Command Line Tools
+if [ "${1:-}" = "--prebuilt" ]; then
+  SRC=./gemini-approve
+  [ -x "$SRC" ] || { echo "同目录下没有可执行的 gemini-approve" >&2; exit 1; }
+else
+  command -v swiftc >/dev/null || { echo "缺少 Xcode Command Line Tools：xcode-select --install" >&2; exit 1; }
+  ./build.sh
+  SRC=dist/gemini-approve
+fi
 
 mkdir -p "$DATA_DIR" "$(dirname "$PLIST")" "$(dirname "$LOG")"
-cp dist/gemini-approve "$DATA_DIR/gemini-approve"
+cp "$SRC" "$DATA_DIR/gemini-approve"
+xattr -d com.apple.quarantine "$DATA_DIR/gemini-approve" 2>/dev/null || true
 # 已有配置不覆盖，保留用户改过的文案/时延
 [ -f "$DATA_DIR/config.json" ] || cp config.json "$DATA_DIR/config.json"
 

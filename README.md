@@ -23,10 +23,20 @@
 
 ## 安装
 
+### 方式一：下载预编译包（不需要 Xcode）
+
+到 [Releases](https://github.com/WGooold/gemini-approve/releases) 下载 `gemini-approve-*-macos-arm64.zip`，解压后：
+
+```sh
+./install.sh --prebuilt
+```
+
+### 方式二：从源码编译
+
 ```sh
 git clone https://github.com/WGooold/gemini-approve.git
 cd gemini-approve
-./install.sh
+./install.sh              # 需要 Xcode Command Line Tools：xcode-select --install
 ```
 
 `install.sh` 会编译、安装到 `~/.local/share/gemini-approve/`、写入并加载 LaunchAgent（登录自启、崩溃自动拉起），然后**自动打开辅助功能设置页**。
