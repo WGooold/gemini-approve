@@ -36,6 +36,7 @@ struct Options {
     var follow = true
     var switchBack = true
     var followCooldown = 120.0
+    var followIdleBackoff = 600.0
     var attentionMarkers: [String] = []
     var composerHints: [String] = []
     var windowlessRecovery = "hide"
@@ -91,6 +92,7 @@ func loadConfig(_ opts: inout Options) {
     if let v = obj["follow"] as? Bool { opts.follow = v }
     if let v = obj["switchBack"] as? Bool { opts.switchBack = v }
     if let v = obj["followCooldown"] as? Double { opts.followCooldown = v }
+    if let v = obj["followIdleBackoff"] as? Double { opts.followIdleBackoff = v }
     if let v = obj["attentionMarkers"] as? [String], !v.isEmpty { opts.attentionMarkers = v }
     if let v = obj["composerHints"] as? [String], !v.isEmpty { opts.composerHints = v }
     if let v = obj["windowlessRecovery"] as? String { opts.windowlessRecovery = v }
@@ -419,24 +421,33 @@ final class Coordinator {
         }
     }
 
-    /// 处理过的行：等“需要注意”徽标消失后才重新武装，避免反复抢视角
-    var followed: Set<String> = []
+    /// 最近一次为该会话动手的时间（冷却用）
+    var followed: [String: Date] = [:]
+    /// 切过去却发现没有可按的按钮（比如它在等你打字）：退避一段时间，别反复抢视角
+    var idleUntil: [String: Date] = [:]
 
     func handleAttention() {
         guard opts.follow else { return }
         for title in windowTitles() {
             let rows = collectSidebarRows(opts, windowTitle: title)
-            let flagged = Set(rows.filter { $0.needsAttention }.map { $0.id })
-            followed = followed.filter { flagged.contains($0) }
-            guard let target = rows.first(where: { $0.needsAttention && !$0.isCurrent && !followed.contains($0.id) }) else { continue }
+            let now = Date()
+            // 只清理很久以前的记录，避免徽标抖动导致立刻重新武装
+            followed = followed.filter { now.timeIntervalSince($0.value) < 1800 }
+            idleUntil = idleUntil.filter { $0.value > now }
+            guard let target = rows.first(where: { row in
+                guard row.needsAttention, !row.isCurrent else { return false }
+                if let t = followed[row.id], now.timeIntervalSince(t) < opts.followCooldown { return false }
+                if idleUntil[row.id] != nil { return false }
+                return true
+            }) else { continue }
             if composerHasDraft(opts) {
                 print("[\(stamp())] skip follow \(target.id)：输入框有草稿")
-                followed.insert(target.id)
+                followed[target.id] = Date()
                 continue
             }
             print("[\(stamp())] follow → \(target.id)  \(String(target.text.prefix(40)))")
             if opts.dryRun {
-                followed.insert(target.id)
+                followed[target.id] = Date()
                 continue
             }
             let origin = rows.first(where: { $0.isCurrent })
@@ -451,10 +462,10 @@ final class Coordinator {
             if opts.verbose { print("  跳转 arrived=\(arrived) 窗口=\(windowTitles().first ?? "-")") }
             guard arrived else {
                 print("[\(stamp())] follow 跳转未生效，跳过 \(target.id)")
-                followed.insert(target.id)
+                followed[target.id] = Date()
                 continue
             }
-            scanAndPress(trigger: "follow")
+            let acted = scanAndPress(trigger: "follow")
             if opts.switchBack, let origin, origin.id != target.id {
                 usleep(useconds_t(jitter(opts.followDelay) * 1_000_000))
                 _ = press(origin.el)
@@ -462,27 +473,32 @@ final class Coordinator {
                 if opts.verbose { print("  切回后窗口=\(windowTitles().first ?? "-")") }
                 print("[\(stamp())] 返回 \(origin.id)")
             }
-            followed.insert(target.id)
+            followed[target.id] = Date()
+            if !acted {
+                idleUntil[target.id] = Date().addingTimeInterval(opts.followIdleBackoff)
+                print("[\(stamp())] \(target.id) 上没有可按的按钮（可能需要你输入），\(Int(opts.followIdleBackoff / 60)) 分钟内不再跳转")
+            }
             return
         }
     }
 
     /// 每轮最多处理一张卡：按完立刻返回，由下一次事件/轮询接手下一张。
     /// 这样每张卡都是对着"按下那一刻"的界面判断的，不会拿着过期的元素句柄空按。
-    func scanAndPress(trigger: String) {
+    @discardableResult
+    func scanAndPress(trigger: String) -> Bool {
         let now = Date()
         let cands = preferredOrder(opts, collectCandidates(opts, verbose: false))
         guard let cand = cands.first(where: { candidate in
             if let t = pressed[candidate.signature], now.timeIntervalSince(t) < 60 { return false }
             if let t = failed[candidate.signature], now.timeIntervalSince(t) < 8 { return false }
             return true
-        }) else { return }
+        }) else { return false }
 
         if opts.dryRun {
             print("[\(stamp())] would press 「\(cand.label)」 trigger=\(trigger)（本轮仅此一张）")
             pressed[cand.signature] = now
             if opts.once { exit(0) }
-            return
+            return true
         }
 
         let wait = jitter(opts.pressDelay)
@@ -495,7 +511,7 @@ final class Coordinator {
         guard let target = fresh else {
             if opts.verbose { print("  卡片已消失，跳过") }
             pressed[cand.signature] = Date()
-            return
+            return true
         }
 
         _ = press(target.el)
@@ -509,6 +525,7 @@ final class Coordinator {
             pressed[cand.signature] = Date()
             if opts.once { exit(0) }
         }
+        return true
     }
 }
 

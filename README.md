@@ -109,6 +109,7 @@ observe 启动 pid=12345 订阅=48 allow=["允许", "允许一次", ...]
 | `follow` | `true` | 是否允许自动切到“需要注意”的会话 |
 | `switchBack` | `true` | 按完是否切回你原来的会话 |
 | `followCooldown` | `120` | 同一会话的最小重试间隔（秒） |
+| `followIdleBackoff` | `600` | 切过去却没有可按的卡片（它在等你打字）时，该会话的跳转退避时间（秒） |
 | `attentionMarkers` | `需要注意 / Needs attention` | 侧边栏待处理徽标文案 |
 | `composerHints` | `接下来做什么？/ Describe a task …` | 输入框占位符，用来判断有没有草稿 |
 | `windowlessRecovery` | `hide` | 关窗后行为：`hide` 重开并隐藏，`off` 只记日志 |
