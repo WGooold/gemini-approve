@@ -151,7 +151,7 @@ struct ApprovalMachine {
 
     // The macOS adapter can spend up to five seconds reading a large tree. An
     // action still needs room for two complete observations, not just timer ticks.
-    private static let refreshBudget = 6.0
+    private static let refreshBudget = 15.0
     private static let verificationBudget = 12.0
     // A second complete observation is still required even with zero user delay.
     private static let recheckGap = 0.12
@@ -187,6 +187,12 @@ struct ApprovalMachine {
         // A failed recheck retains ordinary active polling, not a busy loop.
         let remaining = due - now
         return remaining > 0 ? max(0.015, min(active, remaining)) : active
+    }
+
+    /// 按会话找窗口：SwiftUI 换会话时可能重建窗口元素，身份会变，
+    /// 但"哪个窗口显示着这个会话"始终是可观察的事实。
+    private func windowShowing(_ conversation: String, _ snapshot: Snapshot) -> WindowView? {
+        snapshot.windows?.first { $0.selection == conversation }
     }
 
     var activeWindowID: Int? {
@@ -310,7 +316,8 @@ struct ApprovalMachine {
                         message: "尝试切到待处理会话", timings: [StepTiming(stage: .switchRequest, startedAt: trip.discoveredAt)])
 
         case let .awaitingArrival(trip, deadline):
-            if let w = snapshot.window(trip.target.window), w.scope == trip.target, now <= deadline {
+            if let w = windowShowing(trip.target.conversation, snapshot) ?? snapshot.window(trip.target.window).flatMap({ $0.scope == trip.target ? $0 : nil }),
+               now <= deadline {
                 var visit = trip
                 visit.arrivedAt = now
                 visit.quietUntil = now + 4
@@ -329,8 +336,16 @@ struct ApprovalMachine {
                 return Step(message: "已到达待处理会话", timings: timings)
             }
             if now >= deadline || (snapshot.lost(trip.origin) && snapshot.lost(trip.target)) {
+                let observed: String
+                if let w = snapshot.window(trip.target.window) {
+                    let rows = w.rows.prefix(3).map { $0.id.replacingOccurrences(of: "sidebar.conversation.", with: "") }
+                    observed = "选择=\(w.selection?.replacingOccurrences(of: "sidebar.conversation.", with: "") ?? "nil") 行=\(w.rows.count) 前几行=\(rows)"
+                } else {
+                    observed = "快照里没有窗口 \(trip.target.window)（现有 \(snapshot.windows?.map(\.id) ?? [])）"
+                }
+                followAfter[trip.target] = now + 20
                 deferNavigation(in: trip.origin.window, now: now)
-                return reset("未确认到达目标，结束本次切换")
+                return reset("未确认到达目标，结束本次切换（目标=\(trip.target.conversation.replacingOccurrences(of: "sidebar.conversation.", with: "")) \(observed)）")
             }
             return Step()
 

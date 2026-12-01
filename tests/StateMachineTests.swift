@@ -228,23 +228,31 @@ struct Tests {
     static func wrongArrival() {
         var s = Simulation()
         _ = s.step(0, window(attention: true))
-        check(s.step(0.5, window(attention: true)).action == .navigate(Navigation(from: Scope(window: 1, conversation: source), to: target, returning: false)), "follow on known window")
-        let elsewhere = window(2, selected: target, cards: [card("other window", in: target, window: 2)])
-        check(s.step(1, window(), elsewhere).action == nil, "same target in different window is not arrival")
-        let manual = s.step(1.5, window(selected: other), elsewhere)
-        check(manual.action == nil && manual.message?.contains("未确认") == true, "manual switch doesn't trigger return")
+        check(s.step(0.5, window(attention: true)).action == .navigate(
+            Navigation(from: Scope(window: 1, conversation: source), to: target, returning: false)), "follow on known window")
+        // 窗口元素身份变了（换会话时重建窗口），但显示的正是目标会话：算到达。
+        let rebound = window(2, selected: target, cards: [card("other window", in: target, window: 2)])
+        _ = s.step(1, window(), rebound)
+        check(!s.machine.idle, "a rebound window showing the target counts as arrival")
+        // 用户把这个窗口切到别的会话：结束访问，不强行切回。
+        let takeover = s.step(1.5, window(), window(2, selected: other))
+        check(takeover.message?.contains("不自动切回") == true, "manual takeover ends the visit")
+        check(s.machine.idle, "no ownership after takeover")
     }
 
     static func lateArrival() {
         var s = Simulation()
         _ = s.step(0, window(attention: true)); _ = s.step(0.5, window(attention: true))
-        let timeout = s.step(7, window(selected: target, complete: false))
-        check(timeout.message?.contains("未确认到达") == true && s.machine.idle, "partial arrival cannot complete the trip")
-        _ = s.step(8, window(selected: target, otherAttention: true))
-        check(s.step(8.6, window(selected: target, otherAttention: true)).action == nil && s.machine.idle,
+        // 到达预算 15 秒：7 秒时目标还没出现就继续等，不再 6 秒放弃。
+        check(s.step(7, window()).action == nil && !s.machine.idle, "slow arrival keeps waiting inside the budget")
+        let timeout = s.step(16, window())
+        check(timeout.message?.contains("未确认到达") == true && s.machine.idle, "arrival timeout ends the visit")
+        _ = s.step(17, window(selected: target, otherAttention: true))
+        check(s.step(17.6, window(selected: target, otherAttention: true)).action == nil && s.machine.idle,
               "do not return or navigate again immediately even if the late switch arrives")
-        _ = s.step(13.1, window(selected: target, otherAttention: true))
-        check(s.step(13.6, window(selected: target, otherAttention: true)).action == .navigate(
+        // 超时后该窗口有 15 秒导航静默期，过去之后必须能重新导航。
+        _ = s.step(31.6, window(selected: target, otherAttention: true))
+        check(s.step(32.2, window(selected: target, otherAttention: true)).action == .navigate(
             Navigation(from: Scope(window: 1, conversation: target), to: other, returning: false)),
               "bounded hold must not permanently suspend navigation")
     }
@@ -296,7 +304,7 @@ struct Tests {
             _ = s.step(2.4, window(selected: target)); let result = s.step(2.9, window(selected: target))
             guard let action = result.action else { fatalError("expected restoration intent") }
             let terminal = rejected ? s.machine.dispatchFailed(action, reason: .rejected, now: 3)
-                                    : s.step(9.1, window(selected: target))
+                                    : s.step(19, window(selected: target))
             check(terminal.done && terminal.action == nil && terminal.message != "已切回原会话", "once exits without falsely logging restoration")
         }
     }
