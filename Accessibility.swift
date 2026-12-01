@@ -58,6 +58,10 @@ private struct AXNodeRead {
                 // Gemini reports generic failure (not "unsupported") for these
                 // two optional text-area fields. AXValue still supplies the text.
                 if raw == .failure, role == "AXTextArea", index == 1 || index == 3 { return nil }
+                // AXIdentifier 只是元数据：读不到等于"这个元素没有 id"，不影响结构判断。
+                // Gemini 会对某些 AXGroup 返回 kAXErrorFailure(-25200)，若当成结构损坏，
+                // 整个窗口会被判为不可读，确认卡永远不会被按。
+                if index == 1 { return nil }
                 return "\(role).\(axAttributes[index]):\(raw.rawValue)"
             }
         }
