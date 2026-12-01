@@ -1,0 +1,25 @@
+{
+  "port": 18765,
+  "allowed_cwd_roots": [
+    "~/Projects"
+  ],
+  "allowed_scripts_dir": "~/Projects/my-app/scripts",
+  "allowed_scripts": [
+    "run-ios-tests.py",
+    "run-android-tests.py"
+  ],
+  "allowed_binaries": {
+    "simctl": ["/usr/bin/xcrun", "simctl"],
+    "adb": ["~/Library/Android/sdk/platform-tools/adb"],
+    "xcodebuild": ["/usr/bin/xcodebuild"]
+  },
+  "env": {
+    "DEVELOPER_DIR": "/Applications/Xcode.app/Contents/Developer",
+    "ANDROID_HOME": "~/Library/Android/sdk",
+    "ANDROID_SDK_ROOT": "~/Library/Android/sdk"
+  },
+  "extra_path": [
+    "~/Library/Android/sdk/platform-tools",
+    "~/Library/Android/sdk/emulator"
+  ]
+}
