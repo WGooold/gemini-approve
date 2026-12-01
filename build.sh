@@ -1,14 +1,15 @@
 #!/bin/sh
-# 编译 gemini-approve。产物在 dist/，ad-hoc 签名（可用 CODESIGN_IDENTITY 覆盖）。
+# Compile and verify the signature before replacing the previous artifact.
 set -eu
 cd "$(dirname "$0")"
 
 IDENTITY="${CODESIGN_IDENTITY:--}"
-
 mkdir -p dist
-swiftc -swift-version 5 -O gemini-approve.swift -o dist/gemini-approve
-codesign --force --identifier com.geminiapprove.agent -s "$IDENTITY" dist/gemini-approve >/dev/null 2>&1 \
-  || codesign --force --identifier com.geminiapprove.agent -s - dist/gemini-approve
-
+OUT=$(mktemp -d dist/.build.XXXXXX)
+trap 'rm -rf "$OUT"' EXIT
+swiftc -swift-version 5 -target arm64-apple-macosx15.0 -O \
+  ApprovalMachine.swift InterfaceModel.swift WindowRecovery.swift Accessibility.swift gemini-approve.swift -o "$OUT/gemini-approve"
+codesign --force --identifier com.geminiapprove.agent -s "$IDENTITY" "$OUT/gemini-approve"
+codesign --verify --strict "$OUT/gemini-approve"
+mv -f "$OUT/gemini-approve" dist/gemini-approve
 echo "built: $(pwd)/dist/gemini-approve"
-codesign -dv dist/gemini-approve 2>&1 | grep -E "Identifier|Authority|Signature" | sed 's/^/  /'

@@ -1,146 +1,67 @@
 # gemini-approve
 
-让 Gemini 桌面版（macOS）在 Task 模式里**不再每步都等你点"允许"**。
-
-它不修改 Gemini，不做注入，不碰网络。只是一个本机的辅助功能（Accessibility）小工具：
-看到确认卡片就替你按下「允许」，卡片出现在别的会话里就先切过去、按完再切回来。
-
-```
-[22:21:28] follow → sidebar.conversation.c_15b2…  “…” 需要注意
-[22:21:29] pressed 「允许」 trigger=follow
-```
-
-## 支持范围
-
-| 项 | 值 |
-|---|---|
-| 芯片 | **Apple Silicon（arm64）**，Intel 不支持 |
-| 系统 | macOS 15 及以上（在 macOS 27.2.1 上验证） |
-| Gemini 桌面版 | **1.150.3.1601**（`com.google.GeminiMacOS`，构建代号 Janus） |
-| 编译依赖 | Xcode Command Line Tools（`swiftc`） |
-
-只在上述版本上验证过。Gemini 换版本后按钮的 `AXIdentifier` 或卡片结构若变化，需要重新对一次（方法见文末“排查”）。
+macOS 上的 Gemini Task 模式辅助工具。它读本机辅助功能树，根据配置处理 Gemini 内联确认卡；不注入 Gemini，也不访问网络。**启用后，配置允许的卡片会直接发送批准动作**，包括可能修改或删除文件的工具调用。`denyLabels` 过滤的是**按钮文案**，不是工具要执行的命令。首次使用建议先跑 `--dry-run`；只希望允许一次时，将 `allowLabels` 缩窄到 `允许一次` / `Allow once`。
 
 ## 安装
 
-### 方式一：下载预编译包（不需要 Xcode）
-
-到 [Releases](https://github.com/WGooold/gemini-approve/releases) 下载 `gemini-approve-*-macos-arm64.zip`，解压后：
+目标是 Apple Silicon、macOS 15 及以上。Gemini UI 识别规则基于仓库原先支持的 `com.google.GeminiMacOS` 1.150.3.1601；新版 Gemini 如果改变辅助功能树，工具可能会跳过不认识的卡片。
 
 ```sh
+# 从源码安装（需要 Xcode Command Line Tools）
+./install.sh
+
+# 从 Releases 的预编译压缩包解压后安装（不需要编译器）
 ./install.sh --prebuilt
 ```
 
-### 方式二：从源码编译
-
-```sh
-git clone https://github.com/WGooold/gemini-approve.git
-cd gemini-approve
-./install.sh              # 需要 Xcode Command Line Tools：xcode-select --install
-```
-
-`install.sh` 会编译、安装到 `~/.local/share/gemini-approve/`、写入并加载 LaunchAgent（登录自启、崩溃自动拉起），然后**自动打开辅助功能设置页**。
-
-最后一步必须手动，macOS 不允许程序化授权：
-
-> 系统设置 › 隐私与安全性 › 辅助功能 › **+** › `~/.local/share/gemini-approve/gemini-approve`
-
-（在文件选择框里按 `Cmd+Shift+G` 粘贴路径。加完不需要重启，脚本会自己继续。）
-
-如果你本机有代码签名证书，建议这么装：
-
-```sh
-CODESIGN_IDENTITY="Apple Development: you@example.com (XXXXXXXXXX)" ./install.sh
-```
-
-默认是 ad-hoc 签名，改动重新编译后签名指纹变化，辅助功能授权会失效、需要重新添加；用固定证书签名则后续重编译都能保留授权。
-
-## 确认它真的在跑
+安装器保留已有配置，将程序装到 `~/.local/share/gemini-approve/`，并加载 `com.geminiapprove.agent`。在系统设置 › 隐私与安全性 › 辅助功能添加该目录下的 `gemini-approve`。默认临时签名，重编译后可能需要重新授权；可以通过 `CODESIGN_IDENTITY` 指定固定证书。
 
 ```sh
 tail -f ~/Library/Logs/gemini-approve.log
+./uninstall.sh         # 停止并移除 LaunchAgent
+./uninstall.sh --purge # 一并移除程序和配置
 ```
 
-就绪的样子：
+## 状态机怎么工作
 
-```
-config=/Users/you/.local/share/gemini-approve/config.json
-observe 启动 pid=12345 订阅=48 allow=["允许", "允许一次", ...]
-```
+- **观察 → 等待按压 → 验证。** 只处理已知选中会话内、符合内联卡结构的确认控件：识别同一组中的批准和拒绝按钮及卡片正文；批准按钮还必须可用且在窗口和滚动区内。延迟后重新核对会话、卡片和视口；发生变化就丢弃旧动作，等下一次稳定观察。同一时间只处理一张卡。
+- **动作和结果分开。** `AXPress` 明确拒绝时不进入成功验证；可能已送达的请求以界面观察为准。只有在同一个窗口、同一会话、视口未变，并连续读到卡片消失后，才记为“已确认卡片消失”。这不是服务端回执。不完整的 AX 快照、界面切换、按钮变灰不能当成成功。确认同一张卡仍在时，至少等 8 秒才允许重试；结果不明时不盲重试。
+- **跟进 → 确认到达 → 处理 → 切回。** 侧边栏的「需要注意」只用来选目标，不表示有确认卡。按下目标后，要看到原窗口实际选中目标会话才继续。目标有多张卡时逐张处理；只有输入需求而无卡时延长退避。输入框有草稿、正被使用或状态不明时不自动切换；用户已换会话、原会话不可点时不强行切回。切换超时就放弃此次会话访问，不把迟到的切换当作已确认到达。
+- **进程和窗口生命周期。** 退出 Gemini 后只等待，不启动应用。关窗默认等待；旧配置的 `windowlessRecovery: "hide"` 仍可选，只对仍在后台运行的原 PID 尝试重开，需要已有 macOS 自动化权限，不弹授权提示。AX 读不到窗口列表不等于关了窗口；恢复结果迟到或用户已开始操作时不会隐藏窗口。
 
-如果停在「未获辅助功能权限，等待授权」，说明上面那步没做，或加的是别处的旧文件（例如重编译过）。删掉列表里那条再加一次。
-
-## 它什么时候会动手
-
-只按这几件事同时成立的按钮：
-
-1. 按钮文案（或 `AXIdentifier` 去掉 `tab_stop_` 前缀后）**完全等于**允许列表里的词，默认 `允许` / `允许一次` / `允许在此对话中使用` / `始终允许` / `Allow` / `Allow once` / `Allow for this chat` / `Always allow`；
-2. 文案不命中跳过列表（`拒绝`、`不允许`、`删除`、`移除`、`Cancel`、`Delete` …）；
-3. 按钮在窗口可见区域内且可用；
-4. 卡片在**当前打开的会话**里；不在的话，靠侧边栏「需要注意」徽标判断是哪个会话，切过去按完再切回你原来那个（输入框有草稿时不切）；
-5. **每轮只处理一张卡**：按完立刻重新观察，由下一次事件/轮询接手下一张。同时出现多张时不会拿着过期句柄成批乱按。
-6. 冷却键是"卡片签名"（窗口 + 按钮文案 + 卡片容器文字），不是元素本身：同一张卡重排版后不会被重复按，不同卡片（命令不同）可以连续处理。
-7. 同一张卡 60 秒内只按一次，按完复查卡片是否消失才算成功（SwiftUI 的 `AXPress` 返回值不可靠，只认结果）；没消失则 8 秒后重试并记日志。
-
-每条按下前有 0.5–2.2 秒随机延迟：既要躲开卡片刚渲染完按钮还不可交互的瞬间，也让同意回执的时间分布不像机器。
-
-## 状态兼容性（实测）
-
-| Gemini 窗口状态 | 能否工作 |
-|---|---|
-| 前台 / 后台 / 其他 App 在前 | 可以，且不抢焦点 |
-| ⌘H 隐藏 | 可以 |
-| 最小化 | 可以 |
-| ⌘W 关掉窗口 | 默认自动重开窗口并改为隐藏（`windowlessRecovery: "hide"`），想彻底退出请用 ⌘Q |
-
-⌘Q 退出 App 后不会替你拉起，脚本会等它回来，日志每 5 秒一次。
+`observe` 和 `watch` 共享同一状态机。前者用 AX 事件唤醒并轮询兜底，后者只轮询。两者的 `--dry-run` 都不按、不切会话、不重开窗口；只能观察当下已打开的会话。普通 `--once` 要确认一次卡片消失才退出；若为此切过会话，会先完成或放弃恢复。`--dry-run --once` 找到一个可按候选即退出。
 
 ## 配置
 
-`~/.local/share/gemini-approve/config.json`，改完 `launchctl kickstart -k gui/$(id -u)/com.geminiapprove.agent` 生效。
+修改 `~/.local/share/gemini-approve/config.json` 后，用 `launchctl kickstart -k gui/$(id -u)/com.geminiapprove.agent` 重启。源码默认值见 `config.json`。无效类型或超界数值会阻止启动，避免悄悄落回比预期更宽的审批规则。
 
-| 键 | 默认 | 说明 |
+| 键 | 默认 | 作用 |
 |---|---|---|
-| `allowLabels` | 见上 | 允许按钮文案（完全匹配） |
-| `denyLabels` | 拒绝/删除/取消… | 命中即跳过，优先级高于 allow |
-| `preferLabels` | — | 多个可按时优先选哪个 |
-| `pressDelay` | `[0.4, 1.2]` | 按下前随机延迟（秒） |
-| `followDelay` | `[0.4, 1.2]` | 切会话/切回的随机间隔 |
-| `follow` | `true` | 是否允许自动切到“需要注意”的会话 |
-| `switchBack` | `true` | 按完是否切回你原来的会话 |
-| `followCooldown` | `120` | 同一会话的最小重试间隔（秒） |
-| `followIdleBackoff` | `600` | 切过去却没有可按的卡片（它在等你打字）时，该会话的跳转退避时间（秒） |
-| `attentionMarkers` | `需要注意 / Needs attention` | 侧边栏待处理徽标文案 |
-| `composerHints` | `接下来做什么？/ Describe a task …` | 输入框占位符，用来判断有没有草稿 |
-| `windowlessRecovery` | `hide` | 关窗后行为：`hide` 重开并隐藏，`off` 只记日志 |
-| `intervalMs` | `700` | 慢轮询兜底间隔（正常靠 AXObserver 事件触发） |
+| `allowLabels` / `preferLabels` | 见 `config.json` | 精确匹配批准文案；一张卡有多个允许项时按优先级选一个 |
+| `denyLabels` | 拒绝 / 删除 / 取消等 | 添加要跳过的按钮文案；内置规则不会被覆盖 |
+| `rejectLabels` | `拒绝` / `不允许` / `Deny` / `Don't allow` | 确认卡的拒绝控件标记，不会被按下 |
+| `pressDelay` / `followDelay` | 都为 `[0.4, 1.2]` | 批准或切换前的等待范围（秒） |
+| `follow` / `switchBack` | 都为 `true` | 是否跟进徽标、是否恢复原会话 |
+| `followCooldown` / `followIdleBackoff` | `120` / `600` | 普通跟进与未发现卡片后的退避（秒） |
+| `attentionMarkers` | `需要注意` / `Needs attention` | 匹配侧边栏行的状态字段，不匹配会话标题 |
+| `windowlessRecovery` | `off` | 无窗口时等待；`hide` 为上文所述的后台恢复 |
+| `intervalMs` / `maxDepth` | `700` / `40` | 空闲轮询间隔和 AX 树深度上限 |
 
-命令行也能临时调：`gemini-approve observe --dry-run --verbose`（只看不按）、`--no-follow`、`--no-switch-back`、`--labels 允许,...`。
-
-## 卸载
+## 本地开发与排查
 
 ```sh
-./uninstall.sh          # 停止并移除 LaunchAgent
-./uninstall.sh --purge  # 再删掉程序和配置（辅助功能条目请手动移除）
+./test.sh                         # 无需 Gemini 或辅助功能权限
+./build.sh                        # 编译并验证签名，再更新 dist/gemini-approve
+./dist/gemini-approve observe --dry-run --verbose
+./dist/gemini-approve dump --filter 允许
 ```
 
-## 风险
+- `ApprovalMachine.swift`：状态迁移、超时、退避与动作意图；不依赖 macOS AX。
+- `InterfaceModel.swift`：从快照提取会话、输入框和确认卡。
+- `WindowRecovery.swift`：处理窗口缺失、后台恢复及恢复后的隐藏条件。
+- `Accessibility.swift`：读取真实 AX 树、订阅事件，并在实际发出动作前复查元素。
+- `gemini-approve.swift`：配置、命令行和单线程调度。
 
-它会**自动批准 Gemini 的确认卡片**，包括可能覆盖或删除文件的操作。Gemini 自己的引导文案就写了它可能不经询问地改动文件。用之前请把 `denyLabels` 调到你放心的程度，或者先跑 `--dry-run` 观察一段时间。
-
-辅助功能授权、`AXPress`、随机延迟都只在本机发生；脚本没有网络代码，也不读 Gemini 的数据。账号层面它和你手点「允许」走的是同一套回执，没有额外标记——但绕过确认本身是否算“按界面提示使用服务”，请自己判断。
-
-## 排查
-
-```sh
-~/.local/share/gemini-approve/gemini-approve dump --all            # 整棵辅助功能树
-~/.local/share/gemini-approve/gemini-approve dump --filter 允许     # 只看确认按钮
-```
-
-Gemini 改版后如果不按了，先跑上面第二条，把实际按钮的 `desc` / `id` 对照 `config.json` 的 `allowLabels` 改一下即可。
-
-重新编译（`./build.sh`）会改变二进制，辅助功能授权需要重新添加一次。
-
-## License
+`dump --all` 会打印当前窗口的辅助功能内容，可能包含私密会话，不要直接分享输出。若按钮名字没变但结构不再匹配，不应扩大 `allowLabels` 来绕过结构校验。
 
 MIT

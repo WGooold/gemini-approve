@@ -1,0 +1,375 @@
+import Foundation
+import AppKit
+import ApplicationServices
+
+let geminiBundleID = "com.google.GeminiMacOS"
+func geminiApps() -> [NSRunningApplication] {
+    NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID).filter { !$0.isTerminated }
+}
+
+func readAX(_ element: AXUIElement, _ name: String) -> (AXError, CFTypeRef?) {
+    var value: CFTypeRef?
+    let status = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+    return (status, value)
+}
+
+private func axElement(_ value: CFTypeRef?) -> AXUIElement? {
+    guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    return (value as! AXUIElement)
+}
+
+private func frame(_ position: CFTypeRef?, _ size: CFTypeRef?) -> CGRect? {
+    guard let position, let size, CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+    var origin = CGPoint.zero
+    var extent = CGSize.zero
+    guard AXValueGetValue(position as! AXValue, .cgPoint, &origin), AXValueGetValue(size as! AXValue, .cgSize, &extent),
+          origin.x.isFinite, origin.y.isFinite, extent.width.isFinite, extent.height.isFinite,
+          extent.width > 0, extent.height > 0 else { return nil }
+    return CGRect(origin: origin, size: extent)
+}
+
+private let axAttributes = ["AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue", "AXChildren",
+                            "AXSelected", "AXEnabled", "AXFocused", "AXPosition", "AXSize", "AXVerticalScrollBar",
+                            "AXHorizontalScrollBar"]
+
+private struct AXNodeRead {
+    let values: [CFTypeRef]
+    let problems: [String]
+    var reliable: Bool { problems.isEmpty }
+    subscript(index: Int) -> CFTypeRef? {
+        guard values.indices.contains(index) else { return nil }
+        let value = values[index]
+        return CFGetTypeID(value) == AXValueGetTypeID() && AXValueGetType(value as! AXValue) == .axError ? nil : value
+    }
+
+    init(_ element: AXUIElement) {
+        var result: CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(element, axAttributes as CFArray, [], &result)
+        values = result as? [CFTypeRef] ?? []
+        if status != .success || values.count != axAttributes.count {
+            problems = ["batch:\(status.rawValue)"]
+        } else {
+            let role = values[0] as? String ?? "unknown"
+            problems = values.enumerated().compactMap { index, value in
+                guard CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError else { return nil }
+                var raw: AXError = .failure
+                guard AXValueGetValue(value as! AXValue, .axError, &raw) else { return "invalid-ax-error" }
+                if raw == .noValue || raw == .attributeUnsupported || raw == .notImplemented { return nil }
+                // Gemini reports generic failure (not "unsupported") for these
+                // two optional text-area fields. AXValue still supplies the text.
+                if raw == .failure, role == "AXTextArea", index == 1 || index == 3 { return nil }
+                return "\(role).\(axAttributes[index]):\(raw.rawValue)"
+            }
+        }
+    }
+
+    var role: String { self[0] as? String ?? "" }
+    var identifier: String { self[1] as? String ?? "" }
+    var text: [String] { [self[2], self[3]].compactMap { $0 as? String } }
+    var value: String? { self[4] as? String }
+    var children: [AXUIElement] { self[5] as? [AXUIElement] ?? [] }
+    var selected: Bool { self[6] as? Bool == true }
+    var enabled: Bool { self[7] as? Bool == true }
+    var focused: Bool { self[8] as? Bool == true }
+    var rect: CGRect? { frame(self[9], self[10]) }
+}
+
+private struct TreeReader {
+    var elements: [AXUIElement] = []
+    var clips: [Int: [AXUIElement]] = [:]
+    var issues = Set<String>()
+    var reliable: Bool { issues.isEmpty }
+    var viewportKnown = true
+    var viewport: [Double] = []
+    let maxDepth: Int
+    let deadline: Double
+    var includeDecorations = false
+
+    private mutating func withinBudget(_ depth: Int) -> Bool {
+        if depth > maxDepth { issues.insert("tree-depth-limit"); return false }
+        if elements.count >= 2500 { issues.insert("tree-node-limit"); return false }
+        if uptime() >= deadline { issues.insert("tree-time-limit"); return false }
+        return true
+    }
+
+    mutating func read(_ element: AXUIElement, depth: Int = 0, clip: CGRect? = nil,
+                       clippingAncestors: [AXUIElement] = [], inSidebar: Bool = false, inRow: Bool = false) -> InterfaceNode? {
+        guard withinBudget(depth) else { return nil }
+        let info = AXNodeRead(element)
+        issues.formUnion(info.problems)
+        if info.role.isEmpty { issues.insert("role-missing") }
+        let key = elements.count
+        elements.append(element)
+        if info.role == "AXButton" { clips[key] = clippingAncestors }
+        let visible = info.rect.map { box in clip.map { $0.intersects(box) } ?? false } ?? false
+        var node = InterfaceNode(key: key, role: info.role, id: info.identifier, text: info.text,
+                                 value: info.value, selected: info.selected,
+                                 actionable: visible && info.enabled, focused: info.focused)
+        if info.role == "AXSheet" || info.role == "AXDialog" { issues.insert("modal-window") }
+        let clipsChildren = info.role == "AXWindow" || info.role == "AXScrollArea"
+        let nextClip = clipsChildren ? info.rect.map { bounds in clip.map { $0.intersection(bounds) } ?? bounds } : clip
+        let nextAncestors = clipsChildren ? clippingAncestors + [element] : clippingAncestors
+        // The sidebar outline is a separate scroll view; its movement is not a transcript change.
+        let sidebar = inSidebar || (info.role == "AXScrollArea" && info.children.contains {
+            readAX($0, "AXRole").1 as? String == "AXOutline"
+        })
+        if !sidebar && !inRow && (info.role == "AXWindow" || info.role == "AXScrollArea") {
+            if let rect = info.rect { viewport += [rect.minX, rect.minY, rect.width, rect.height] }
+            else { viewportKnown = false }
+            for index in [11, 12] {
+                guard let raw = info[index] else { continue }
+                guard let bar = axElement(raw), let number = readAX(bar, "AXValue").1 as? NSNumber,
+                      number.doubleValue.isFinite else { viewportKnown = false; continue }
+                viewport.append((number.doubleValue * 10_000).rounded() / 10_000)
+            }
+        }
+        // The model doesn't consume descendants of identified action buttons or
+        // sidebar buttons. A diagnostic dump can still request the raw tree.
+        if !includeDecorations && info.role == "AXButton",
+           info.identifier.hasPrefix("tab_stop_") || info.identifier.hasPrefix(InterfaceModel.sidebarPrefix) { return node }
+        for child in info.children {
+            guard withinBudget(depth + 1) else { break }
+            if let result = read(child, depth: depth + 1, clip: nextClip, clippingAncestors: nextAncestors, inSidebar: sidebar,
+                                 inRow: inRow || info.role == "AXRow") {
+                node.children.append(result)
+            }
+        }
+        return node
+    }
+}
+
+private struct CapturedWindow {
+    let interpreted: InterpretedWindow
+    let elements: [AXUIElement]
+    let clips: [Int: [AXUIElement]]
+
+    func selectionIs(_ scope: Scope) -> Bool {
+        guard interpreted.view.scope == scope, let key = interpreted.selectionKey,
+              let proof = interpreted.selectionProofKey else { return false }
+        guard readAX(elements[key], "AXIdentifier").1 as? String == scope.conversation else { return false }
+        if let outline = interpreted.selectionOutlineKey, let row = interpreted.selectionRowKey {
+            let (status, value) = readAX(elements[outline], "AXSelectedRows")
+            switch status {
+            case .success:
+                guard let selected = value as? [AXUIElement], selected.count == 1 else { return false }
+                return CFEqual(selected[0], elements[row])
+            case .attributeUnsupported, .notImplemented: break
+            default: return false
+            }
+        }
+        return readAX(elements[proof], "AXSelected").1 as? Bool == true
+    }
+
+    func composerIsEmpty() -> Bool {
+        guard let key = interpreted.composerKey else { return false }
+        let info = AXNodeRead(elements[key])
+        return info.reliable && info.role == "AXTextArea" && info.value == "" && !info.focused
+    }
+
+    func actionable(_ key: Int, info: AXNodeRead) -> Bool {
+        guard info.reliable, info.role == "AXButton", info.enabled, let button = info.rect,
+              let parents = clips[key], !parents.isEmpty else { return false }
+        var visible = button
+        for parent in parents {
+            guard let bounds = frame(readAX(parent, "AXPosition").1, readAX(parent, "AXSize").1) else { return false }
+            visible = visible.intersection(bounds)
+            if visible.isEmpty { return false }
+        }
+        return true
+    }
+}
+
+func uptime() -> Double { ProcessInfo.processInfo.systemUptime }
+
+enum AXDispatch {
+    case stale
+    case rejected(AXError)
+    case attempted(AXError)
+}
+
+final class AccessibilitySession {
+    let application: NSRunningApplication
+    let root: AXUIElement
+    private let policy: LabelPolicy
+    private let depth: Int
+    private var windows: [(id: Int, el: AXUIElement)] = []
+    private var nextID = 1
+    private var scanOrder = WindowScanOrder()
+    private var captures: [Int: CapturedWindow] = [:]
+    private var presentations: [(id: Int, window: Int, el: AXUIElement, seen: Double)] = []
+    private var nextPresentation = 1
+    private var observer: AXObserver?
+    var onChange: (() -> Void)?
+    var observing: Bool { observer != nil }
+    private(set) var readIssues = Set<String>()
+
+    init(application: NSRunningApplication, policy: LabelPolicy, depth: Int) {
+        self.application = application
+        self.policy = policy
+        self.depth = depth
+        root = AXUIElementCreateApplication(application.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.25)
+    }
+
+    func observe() {
+        var created: AXObserver?
+        let status = AXObserverCreate(application.processIdentifier, { _, _, _, pointer in
+            guard let pointer else { return }
+            Unmanaged<AccessibilitySession>.fromOpaque(pointer).takeUnretainedValue().onChange?()
+        }, &created)
+        guard status == .success, let created else { return }
+        observer = created
+        subscribe(root, notifications: ["AXWindowCreated", "AXFocusedWindowChanged", "AXFocusedUIElementChanged", "AXLayoutChanged"])
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(created), .defaultMode)
+    }
+
+    func stop() {
+        if let observer { CFRunLoopRemoveSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(observer), .defaultMode) }
+        observer = nil
+        onChange = nil
+    }
+
+    private func subscribe(_ element: AXUIElement, notifications: [String]) {
+        guard let observer else { return }
+        for name in notifications {
+            AXObserverAddNotification(observer, element, name as CFString, Unmanaged.passUnretained(self).toOpaque())
+        }
+    }
+
+    private let windowNotifications = ["AXLayoutChanged", "AXValueChanged", "AXSelectedRowsChanged", "AXUIElementDestroyed"]
+
+    func snapshot(activeWindowID: Int?) -> Snapshot {
+        captures.removeAll(keepingCapacity: true)
+        readIssues.removeAll(keepingCapacity: true)
+        let (status, raw) = readAX(root, "AXWindows")
+        guard status == .success, let current = raw as? [AXUIElement] else { return Snapshot(windows: nil) }
+        let previous = windows
+        windows = []
+        for element in current where !windows.contains(where: { CFEqual($0.el, element) }) {
+            if let old = previous.first(where: { CFEqual($0.el, element) }) { windows.append(old) }
+            else {
+                windows.append((nextID, element))
+                nextID += 1
+                subscribe(element, notifications: windowNotifications)
+            }
+        }
+        if let observer {
+            for old in previous where !windows.contains(where: { $0.id == old.id }) {
+                for name in windowNotifications { AXObserverRemoveNotification(observer, old.el, name as CFString) }
+            }
+        }
+        let now = uptime()
+        let deadline = now + 5
+        let open = Set(windows.map(\.id))
+        presentations.removeAll { !open.contains($0.window) || now - $0.seen > 10 }
+        let byID = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, $0.el) })
+        let ids = windows.map(\.id)
+        let ordered = activeWindowID == nil ? scanOrder.idleOrder(ids) : ids
+        var views: [WindowView] = []
+        for id in ordered {
+            guard let element = byID[id] else { continue }
+            if let activeWindowID, activeWindowID != id {
+                views.append(unobservedWindow(id))
+                continue
+            }
+            var reader = TreeReader(maxDepth: depth, deadline: deadline)
+            if let tree = reader.read(element) {
+                readIssues.formUnion(reader.issues)
+                let interpreted = InterfaceModel.interpret(tree, window: id, complete: reader.reliable,
+                                                            viewport: reader.viewportKnown ? reader.viewport : nil, policy: policy)
+                let capture = CapturedWindow(interpreted: interpreted, elements: reader.elements, clips: reader.clips)
+                var view = interpreted.view
+                // The sidebar and transcript are read sequentially. Verify that
+                // they still belong to the same selected row after reading the tree.
+                if let scope = view.scope, view.complete, !capture.selectionIs(scope) {
+                    readIssues.insert("selection-changed-during-scan")
+                    views.append(unobservedWindow(id))
+                    continue
+                }
+                captures[id] = capture
+                for (index, key) in interpreted.anchors.enumerated() {
+                    let el = reader.elements[key]
+                    if let i = presentations.firstIndex(where: { $0.window == id && CFEqual($0.el, el) }) {
+                        presentations[i].seen = now
+                        view.cards[index].presentation = presentations[i].id
+                    } else {
+                        view.cards[index].presentation = nextPresentation
+                        presentations.append((nextPresentation, id, el, now))
+                        nextPresentation += 1
+                    }
+                }
+                views.append(view)
+            } else {
+                readIssues.formUnion(reader.issues)
+                views.append(unobservedWindow(id))
+            }
+        }
+        return Snapshot(windows: views)
+    }
+
+    private func unobservedWindow(_ id: Int) -> WindowView {
+        WindowView(id: id, selection: nil, complete: false, composerEmpty: false,
+                   rows: [], cards: [], viewport: nil)
+    }
+
+    func perform(_ action: Action) -> AXDispatch {
+        let scope: Scope
+        switch action { case .press(let a): scope = a.card.scope; case .navigate(let n): scope = n.from }
+        guard AXIsProcessTrusted(), !application.isTerminated, let window = captures[scope.window],
+              window.interpreted.view.complete, window.selectionIs(scope) else { return .stale }
+        let key: Int
+        switch action {
+        case .press(let approval):
+            guard let binding = window.interpreted.approvalKeys[approval.card] else { return .stale }
+            key = binding.button
+            var latest = TreeReader(maxDepth: 12, deadline: uptime() + 0.35)
+            guard let body = latest.read(window.elements[binding.body]), latest.reliable,
+                  InterfaceModel.cardBody(body) == approval.card.body,
+                  latest.elements.contains(where: { CFEqual($0, window.elements[key]) }),
+                  latest.elements.contains(where: { CFEqual($0, window.elements[binding.reject]) }),
+                  let rejectID = readAX(window.elements[binding.reject], "AXIdentifier").1 as? String,
+                  rejectID.hasPrefix("tab_stop_"), policy.reject.contains(LabelPolicy.label(String(rejectID.dropFirst("tab_stop_".count))))
+            else { return .stale }
+        case .navigate(let navigation):
+            guard let found = window.interpreted.rowKeys[navigation.to], window.composerIsEmpty() else { return .stale }
+            key = found
+        }
+        let button = window.elements[key]
+        let info = AXNodeRead(button)
+        guard window.actionable(key, info: info) else { return .stale }
+        switch action {
+        case .press(let approval):
+            guard policy.approvalLabel(id: info.identifier, text: info.text) == approval.label else { return .stale }
+        case .navigate(let n):
+            guard info.identifier == n.to, n.returning || policy.needsAttention(info.text) else { return .stale }
+        }
+        if case .navigate = action, !window.composerIsEmpty() { return .stale }
+        guard window.selectionIs(scope), !application.isTerminated, AXIsProcessTrusted() else { return .stale }
+        let status = AXUIElementPerformAction(button, kAXPressAction as CFString)
+        switch status {
+        case .actionUnsupported, .notImplemented, .illegalArgument, .invalidUIElement, .apiDisabled:
+            return .rejected(status)
+        default:
+            // .cannotComplete and .failure may still have delivered the action.
+            return .attempted(status)
+        }
+    }
+
+    func dump(filter: String?, all: Bool) {
+        let (_, raw) = readAX(root, "AXWindows")
+        for window in raw as? [AXUIElement] ?? [] {
+            var reader = TreeReader(maxDepth: depth, deadline: uptime() + 5, includeDecorations: true)
+            guard let tree = reader.read(window) else { continue }
+            func printNode(_ node: InterfaceNode, depth: Int) {
+                let text = ([node.id] + node.text + [node.value ?? ""]).joined(separator: " ")
+                let interesting = filter.map { text.contains($0) } ?? (policy.allow + policy.deny).contains { text.contains($0) }
+                if all || interesting {
+                    print("\(String(repeating: "  ", count: depth))\(node.role) id=\(node.id) selected=\(node.selected) \(text.prefix(240))")
+                }
+                for child in node.children { printNode(child, depth: depth + 1) }
+            }
+            printNode(tree, depth: 0)
+            if !reader.reliable { print("[辅助功能树未完整读取：\(reader.issues.sorted().joined(separator: ", "))]") }
+        }
+    }
+}

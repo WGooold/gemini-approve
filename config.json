@@ -52,5 +52,12 @@
     0.4,
     1.2
   ],
-  "windowlessRecovery": "hide"
+  "windowlessRecovery": "off",
+  "followIdleBackoff": 600,
+  "rejectLabels": [
+    "拒绝",
+    "不允许",
+    "Deny",
+    "Don't allow"
+  ]
 }
