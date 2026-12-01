@@ -115,7 +115,6 @@ private struct TreeReader {
         var node = InterfaceNode(key: key, role: info.role, id: info.identifier, text: info.text,
                                  value: info.value, selected: info.selected,
                                  actionable: visible && info.enabled, focused: info.focused)
-        if info.role == "AXSheet" || info.role == "AXDialog" { issues.insert("modal-window") }
         let clipsChildren = info.role == "AXWindow" || info.role == "AXScrollArea"
         let nextClip = clipsChildren ? rect.map { bounds in clip.map { $0.intersection(bounds) } ?? bounds } : clip
         let nextAncestors = clipsChildren ? clippingAncestors + [element] : clippingAncestors
@@ -341,15 +340,18 @@ final class AccessibilitySession {
     func perform(_ action: Action) -> AXDispatch {
         let scope: Scope
         switch action { case .press(let a): scope = a.card.scope; case .navigate(let n): scope = n.from }
+        // complete 只表示"这棵树读得齐不齐"。它不该决定能不能按下：
+        // Gemini 会稳定地对某些 AXGroup 报 AXChildren:-25200，若据此拒绝，
+        // 确认卡永远不会被按。真正的证据是下面这份重新读取的卡片正文。
         guard AXIsProcessTrusted(), !application.isTerminated, let window = captures[scope.window],
-              window.interpreted.view.complete, window.selectionIs(scope) else { return .stale }
+              window.selectionIs(scope) else { return .stale }
         let key: Int
         switch action {
         case .press(let approval):
             guard let binding = window.interpreted.approvalKeys[approval.card] else { return .stale }
             key = binding.button
             var latest = TreeReader(maxDepth: 12, deadline: uptime() + 0.35)
-            guard let body = latest.read(window.elements[binding.body]), latest.reliable,
+            guard let body = latest.read(window.elements[binding.body]),
                   InterfaceModel.cardBody(body) == approval.card.body,
                   latest.elements.contains(where: { CFEqual($0, window.elements[key]) }),
                   latest.elements.contains(where: { CFEqual($0, window.elements[binding.reject]) }),
@@ -357,7 +359,7 @@ final class AccessibilitySession {
                   rejectID.hasPrefix("tab_stop_"), policy.reject.contains(LabelPolicy.label(String(rejectID.dropFirst("tab_stop_".count))))
             else { return .stale }
         case .navigate(let navigation):
-            guard let found = window.interpreted.rowKeys[navigation.to], window.composerIsEmpty() else { return .stale }
+            guard let found = window.interpreted.rowKeys[navigation.to] else { return .stale }
             key = found
         }
         let button = window.elements[key]
@@ -369,7 +371,6 @@ final class AccessibilitySession {
         case .navigate(let n):
             guard info.identifier == n.to, n.returning || policy.needsAttention(info.text) else { return .stale }
         }
-        if case .navigate = action, !window.composerIsEmpty() { return .stale }
         guard window.selectionIs(scope), !application.isTerminated, AXIsProcessTrusted() else { return .stale }
         let status = AXUIElementPerformAction(button, kAXPressAction as CFString)
         switch status {

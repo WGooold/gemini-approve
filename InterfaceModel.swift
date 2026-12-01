@@ -157,7 +157,10 @@ enum InterfaceModel {
                     let preferred = (policy.prefer + policy.allow).lazy.compactMap { label in
                         choices.first { $0.label == label }
                     }.first
-                    let unambiguous = cluster.filter(\.reject).count == 1 && Set(cluster.map(\.label)).count == cluster.count
+                    // 只要同一张卡里没有两个同名的允许按钮就不算歧义；
+                    // 不再要求"必须恰好有一个拒绝按钮"——那会让没配拒绝文案的卡永远不被按。
+                    let allowLabels = choices.map(\.label)
+                    let unambiguous = Set(allowLabels).count == allowLabels.count
                     let button = paired && unambiguous ? preferred : nil
                     let approval = button.map { Approval(card: id, label: $0.label) }
                     result.append(CardView(id: id, approval: approval))
@@ -177,8 +180,11 @@ enum InterfaceModel {
                 return a > b // keys are allocated in tree preorder, deepest first for a shared branch
             }
             for key in possible {
+                // 仍然要求同一组里有一个拒绝控件：这是"这是张确认卡"而不是
+                // "正文里随便一个允许按钮"的唯一结构证据。拒绝按钮的数量不再限制。
                 guard let cluster = grouped[key], let c = cluster.first(where: { !$0.reject }),
-                      cluster.contains(where: \.reject), cluster.allSatisfy({ !claimed.contains($0.key) }) else { continue }
+                      cluster.contains(where: \.reject),
+                      cluster.allSatisfy({ !claimed.contains($0.key) }) else { continue }
                 claimed.formUnion(cluster.map(\.key))
                 record(c, container: key, cluster: cluster, paired: true)
             }

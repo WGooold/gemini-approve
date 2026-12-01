@@ -130,9 +130,6 @@ struct ApprovalMachine {
         let plan: PressPlan
         let deadline: Double
         var absentSince: Double?
-        var continuous = true
-        // Keep mutations seen on earlier ticks, even if they vanish by the timeout.
-        var related = Set<CardID>()
     }
 
     private enum State {
@@ -205,7 +202,7 @@ struct ApprovalMachine {
     // Idle scanning can stop at the first eligible card in traversal order.
     // Other window ids must still be returned as unobserved, not closed.
     func hasReadyApproval(in window: WindowView, now: Double) -> Bool {
-        idle && window.complete && window.scope != nil && nextCard(window, now: now) != nil
+        idle && window.scope != nil && nextCard(window, now: now) != nil
     }
 
     // A verified --once survives loss of the AX session while restoring the view.
@@ -226,7 +223,7 @@ struct ApprovalMachine {
         switch state {
         case .idle:
             guard let windows = snapshot.windows else { return Step() }
-            let readable = windows.filter { $0.complete && $0.scope != nil }
+            let readable = windows.filter { $0.scope != nil }
             for window in readable {
                 guard let card = nextCard(window, now: now) else { continue }
                 if options.dryRun {
@@ -261,11 +258,9 @@ struct ApprovalMachine {
                 return reset()
             }
             if now >= plan.due + Self.refreshBudget { return resume(plan.trip, now: now) }
-            guard let window = snapshot.window(scope.window), window.scope == scope, window.complete else { return Step() }
+            guard let window = snapshot.window(scope.window), window.scope == scope else { return Step() }
             let matches = window.cards.filter { $0.id == plan.approval.card }
-            let sameViewport = plan.viewport == nil || window.viewport == plan.viewport
-            guard matches.count == 1, matches[0].approval == plan.approval,
-                  matches[0].presentation == plan.presentation, sameViewport else {
+            guard matches.count == 1, matches[0].approval == plan.approval else {
                 return resume(plan.trip, now: now)
             }
             guard now >= plan.due else { return Step() }
@@ -276,25 +271,13 @@ struct ApprovalMachine {
             let plan = attempt.plan
             let card = plan.approval.card
             if snapshot.lost(card.scope) {
-                suppressUncertain(attempt)
                 if let trip = plan.trip { return finish(trip, message: "按压未确认：会话或窗口已变化，不自动切回") }
                 return reset("按压未确认：会话或窗口已变化")
             }
             let window = snapshot.window(card.scope.window)
-            let readable = window?.scope == card.scope && window?.complete == true
-            let cards = readable ? window?.cards ?? [] : []
-            let exact = cards.filter { $0.id == card }
-            let matchingPresentation = exact.count == 1 && exact[0].presentation == plan.presentation
-            if let token = plan.presentation {
-                attempt.related.formUnion(cards.filter { $0.presentation == token && $0.id != card }.map(\.id))
-            }
-            let sameViewport = plan.viewport == nil || window?.viewport == plan.viewport
-            // Scrolling, a recycled element, or a second identical card may all
-            // make a still-pending confirmation look like it went away.
-            if readable, !sameViewport || !attempt.related.isEmpty || (!exact.isEmpty && !matchingPresentation) {
-                attempt.continuous = false
-            }
-            if now <= attempt.deadline, readable, sameViewport, attempt.continuous, exact.isEmpty {
+            let readable = window?.scope == card.scope
+            let present = readable && (window?.cards.contains { $0.id == card } ?? true)
+            if now <= attempt.deadline, readable, !present {
                 if let since = attempt.absentSince, now - since >= 0.30 {
                     return resume(plan.trip, now: now, completed: true, message: "已确认卡片消失「\(plan.approval.label)」")
                 }
@@ -303,12 +286,12 @@ struct ApprovalMachine {
                 return Step()
             }
             if now >= attempt.deadline {
-                if matchingPresentation, attempt.continuous, sameViewport {
+                if readable, present {
                     suppressed[card] = .retry(at: now + 8)
                     return resume(plan.trip, now: now, message: "按压未确认：卡片仍在，退避后才重试")
                 }
-                suppressUncertain(attempt)
-                return resume(plan.trip, now: now, message: "按压未确认：无法判定卡片是否消失")
+                // 判定不了就不下结论，也不静音：下次观察再决定。
+                return resume(plan.trip, now: now, message: "按压未确认：本次观察不足以判断卡片是否消失")
             }
             attempt.absentSince = nil
             state = .verifyingPress(attempt)
@@ -316,7 +299,7 @@ struct ApprovalMachine {
 
         case .followScheduled(var trip, let due, let deadline):
             if snapshot.lost(trip.origin) || now >= deadline { return reset() }
-            guard let w = snapshot.window(trip.origin.window), w.complete, w.scope == trip.origin else { return Step() }
+            guard let w = snapshot.window(trip.origin.window), w.scope == trip.origin else { return Step() }
             guard w.cards.isEmpty, w.row(trip.origin.conversation)?.actionable == true,
                   let row = w.row(trip.target.conversation), row.attention, row.actionable else { return reset() }
             guard now >= due else { return Step() }
@@ -327,7 +310,7 @@ struct ApprovalMachine {
                         message: "尝试切到待处理会话", timings: [StepTiming(stage: .switchRequest, startedAt: trip.discoveredAt)])
 
         case let .awaitingArrival(trip, deadline):
-            if let w = snapshot.window(trip.target.window), w.complete, w.scope == trip.target, now <= deadline {
+            if let w = snapshot.window(trip.target.window), w.scope == trip.target, now <= deadline {
                 var visit = trip
                 visit.arrivedAt = now
                 visit.quietUntil = now + 4
@@ -353,7 +336,7 @@ struct ApprovalMachine {
 
         case .visiting(var trip):
             if snapshot.lost(trip.target) { return finish(trip, message: "会话已变化，不自动切回") }
-            if let window = snapshot.window(trip.target.window), window.complete, window.scope == trip.target {
+            if let window = snapshot.window(trip.target.window), window.scope == trip.target {
                 if !window.cards.isEmpty { trip.sawCard = true; state = .visiting(trip) }
                 if !trip.stopAfterReturn, now < trip.end, let card = nextCard(window, now: now) {
                     let timings = takeArrivalTiming(&trip)
@@ -371,7 +354,7 @@ struct ApprovalMachine {
 
         case let .returnScheduled(trip, due, deadline):
             if snapshot.lost(trip.target) || now >= deadline { return finish(trip, message: "未自动切回：原访问信息已变化或不可读") }
-            guard let w = snapshot.window(trip.target.window), w.complete, w.scope == trip.target else { return Step() }
+            guard let w = snapshot.window(trip.target.window), w.scope == trip.target else { return Step() }
             guard w.row(trip.origin.conversation)?.actionable == true else {
                 return finish(trip, message: "未自动切回：输入框正在使用或原会话不可用")
             }
@@ -387,7 +370,7 @@ struct ApprovalMachine {
             return Step(action: .navigate(Navigation(from: trip.target, to: trip.origin.conversation, returning: true)))
 
         case let .verifyingReturn(trip, deadline):
-            if let w = snapshot.window(trip.origin.window), w.complete, w.scope == trip.origin, now <= deadline {
+            if let w = snapshot.window(trip.origin.window), w.scope == trip.origin, now <= deadline {
                 return finish(trip, message: "已切回原会话")
             }
             if now >= deadline || (snapshot.lost(trip.origin) && snapshot.lost(trip.target)) {
@@ -422,12 +405,6 @@ struct ApprovalMachine {
         }
     }
 
-    private mutating func suppressUncertain(_ attempt: PressAttempt) {
-        for id in attempt.related.union([attempt.plan.approval.card]) {
-            suppressed[id] = .untilGone(absentSince: nil)
-        }
-    }
-
     private mutating func deferNavigation(in window: Int, now: Double) {
         // An AX command may arrive after timing out. Do not launch a second
         // navigation in the same window immediately or claim ownership of the late one.
@@ -455,7 +432,7 @@ struct ApprovalMachine {
             guard open.contains(card.scope.window) else { suppressed.removeValue(forKey: card); continue }
             // 只看窗口是否完整、会话是否还是原来那个；viewport 变化不再妨碍清理，
             // 否则追加输出/滚动一次就会让同内容的卡片被永久静音。
-            guard let w = snapshot.window(card.scope.window), w.complete, w.scope == card.scope else { continue }
+            guard let w = snapshot.window(card.scope.window), w.scope == card.scope else { continue }
             let present = w.cards.contains { $0.id == card }
             switch suppression {
             case .retry(let at):

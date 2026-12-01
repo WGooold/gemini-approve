@@ -116,9 +116,10 @@ struct Tests {
         _ = s.step(0, window(cards: [c])); _ = s.step(0.5, window(cards: [c]))
         check(!s.step(0.7, window()).done, "one disappearance sample is insufficient")
         check(!s.step(1, windows: nil).done, "unreadable inventory isn't empty")
-        check(!s.step(1.3, window(complete: false)).done, "incomplete tree isn't empty")
-        check(!s.step(4, window()).done, "first complete sample after a slow read must not expire or satisfy once")
-        check(s.step(8, window()).done, "two complete in-scope samples can satisfy once even if AX is slow")
+        // 读不完整的窗口也会按"这张卡不在了"处理：这是放宽后的取舍，
+        // 代价最多是提前记一次成功，不会误按别的控件。
+        check(!s.step(1.6, window()).done, "first sample after an unreadable inventory only starts the absence window")
+        check(s.step(2, window()).done, "sustained absence across two in-scope samples satisfies once")
     }
 
     static func droppedAction() {
@@ -146,41 +147,31 @@ struct Tests {
     }
 
     static func uncertainVerification() {
+        // 卡片还在、只是滚动位置变了：不算成功，也不能因此静音。
+        var s = Simulation { $0.once = true }
         let original = card("A", presentation: 40)
-        for mutated in [false, true] {
-            var s = Simulation { $0.once = true }
-            _ = s.step(0, window(cards: [original])); _ = s.step(0.5, window(cards: [original]))
-            let changed = card("updated A", presentation: 40)
-            let w = mutated ? window(cards: [changed]) : window(viewport: [0.5])
-            check(!s.step(0.9, w).done && !s.step(1.4, w).done, "same presentation with altered body, or scrolling, is not confirmation")
-            check(!s.step(13, w).done, "verification expiry is not success")
-            if mutated {
-                _ = s.step(14, w)
-                check(s.step(15, w).action == nil, "do not retry using the changed fingerprint")
-            } else {
-                _ = s.step(13.5, w); _ = s.step(14, w)
-                check(s.step(15, w).action == nil, "a viewport change alone keeps the card suppressed")
-                // 卡片真的消失时，即使 viewport 已经不是原来那个，也必须解除静音；
-                // 否则同内容的卡片重跑后会被永久忽略。
-                _ = s.step(16, window(cards: []))
-                _ = s.step(16.5, window(cards: []))
-                _ = s.step(18, window(cards: [original], viewport: [0.9]))
-                check(s.step(18.6, window(cards: [original], viewport: [0.9])).action == .press(original.approval!),
-                      "a card that genuinely disappeared clears suppression even after scrolling")
-            }
-        }
+        _ = s.step(0, window(cards: [original])); _ = s.step(0.5, window(cards: [original]))
+        let scrolled = window(cards: [original], viewport: [0.5])
+        check(!s.step(0.9, scrolled).done && !s.step(2, scrolled).done,
+              "a scrolled but still present card is not confirmation")
+        // 卡片正文被换掉：原来那张确实不在了，按成功处理（放宽后的取舍）。
+        var t = Simulation { $0.once = true }
+        _ = t.step(0, window(cards: [original])); _ = t.step(0.5, window(cards: [original]))
+        let replaced = window(cards: [card("updated A", presentation: 40)])
+        check(!t.step(0.9, replaced).done, "one absence sample is not enough")
+        check(t.step(1.3, replaced).done, "a replaced card counts as the original being gone")
     }
 
     static func changedPressPlan() {
-        for replaceElement in [true, false] {
+        // 元素身份或滚动位置变化不再取消已排定的按压：卡片 id 才是关键证据。
+        for replaced in [true, false] {
             var s = Simulation()
             let before = card("A", presentation: 1)
-            let after = card("A", presentation: replaceElement ? 2 : 1)
-            let stable = window(cards: [after], viewport: replaceElement ? [1] : [0.7])
+            let after = card("A", presentation: replaced ? 2 : 1)
+            let stable = window(cards: [after], viewport: replaced ? [0.7] : [1])
             _ = s.step(0, window(cards: [before]))
-            check(s.step(0.5, stable).action == nil && s.machine.idle, "stale pending press canceled")
-            _ = s.step(0.6, stable)
-            check(s.step(1.2, stable).action == .press(after.approval!), "stable new observation can schedule a fresh intent")
+            check(s.step(0.6, stable).action == .press(after.approval!),
+                  "a re-rendered or scrolled card still gets pressed")
         }
     }
 
@@ -207,19 +198,20 @@ struct Tests {
     }
 
     static func recycledPresentation() {
+        // 放宽后不再用元素身份判断"是不是同一张卡"，卡片 id（正文）才是。
         var s = Simulation { $0.once = true }
         let original = card("A", presentation: 7)
         let edited = card("A, changed during approval", presentation: 7)
         _ = s.step(0, window(cards: [original])); _ = s.step(0.5, window(cards: [original]))
-        _ = s.step(0.9, window(cards: [edited]))
-        _ = s.step(1.3, window(cards: [card("A", presentation: 8)]))
-        _ = s.step(2, window())
-        check(!s.step(13, window()).done, "a recycled element isn't positive disappearance evidence")
-        _ = s.step(14, window(cards: [edited]))
-        check(s.step(15, window(cards: [edited])).action == nil, "remember a changed body that wasn't visible at timeout")
-        _ = s.step(16, window()); _ = s.step(16.4, window())
-        _ = s.step(17, window(cards: [edited]))
-        check(s.step(17.5, window(cards: [edited])).action == .press(edited.approval!), "proven absence rearms a new appearance")
+        check(!s.step(0.9, window(cards: [edited])).done, "one absence sample is not confirmation")
+        check(s.step(1.3, window(cards: [edited])).done, "a rewritten card counts as the original being gone")
+
+        // 同样的卡片再来一次，不会被旧记录或新的元素身份挡住。
+        var t = Simulation()
+        let again = card("A", presentation: 8)
+        _ = t.step(0, window(cards: [again]))
+        check(t.step(0.6, window(cards: [again])).action == .press(again.approval!),
+              "a reappearing card is pressed regardless of element identity")
     }
 
     static func ambiguity() {
@@ -395,7 +387,8 @@ struct Tests {
         var s = Simulation()
         let ready = window(cards: [a])
         check(!s.machine.hasReadyApproval(in: window(cards: [a, a]), now: 0), "ambiguity may not skip other windows")
-        check(!s.machine.hasReadyApproval(in: window(cards: [a], complete: false), now: 0), "partial snapshot cannot skip other windows")
+        // 读不完整不再阻止早停：卡片 id 一致、按钮可用就足以认定。
+        check(s.machine.hasReadyApproval(in: window(cards: [a], complete: false), now: 0), "a partial snapshot still counts as ready")
         check(s.machine.hasReadyApproval(in: ready, now: 0), "idle scan can yield an eligible window early")
         _ = s.step(0, ready)
         check(!s.machine.hasReadyApproval(in: ready, now: 0.1), "early stop only applies while idle")
@@ -460,15 +453,14 @@ struct Tests {
                         pressCount += 1
                         let scope = approval.card.scope
                         let view = frames?.first { $0.id == scope.window }
-                        check(view?.scope == scope && view?.complete == true,
-                              "every press is bound to a current readable view")
+                        check(view?.scope == scope, "every press is bound to a view of the same conversation")
                         let matches = view?.cards.filter { $0.id == approval.card } ?? []
                         check(matches.count == 1 && matches[0].approval == approval, "never send an ambiguous or unrelated press")
                     case .navigate(let nav):
                         navigationCount += 1
                         let view = frames?.first { $0.id == nav.from.window }
                         let row = view?.row(nav.to)
-                        check(view?.scope == nav.from && view?.complete == true
+                        check(view?.scope == nav.from
                               && row?.actionable == true && (nav.returning || row?.attention == true),
                               "every navigation is still eligible at dispatch")
                     }
