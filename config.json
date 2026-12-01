@@ -52,7 +52,7 @@
     0.4,
     1.2
   ],
-  "windowlessRecovery": "off",
+  "windowlessRecovery": "hide",
   "followIdleBackoff": 600,
   "rejectLabels": [
     "拒绝",

@@ -33,7 +33,7 @@ private struct Options {
     var machine = MachineOptions()
     var policy = LabelPolicy()
     var mode = Mode.observe
-    var windowless = Windowless.off
+    var windowless = Windowless.hide
     var intervalMs = 700
     var depth = 40
     var pressDelay = [0.4, 1.2]
