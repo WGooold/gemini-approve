@@ -40,7 +40,7 @@ tail -f ~/Library/Logs/gemini-approve.log
 | `allowLabels` / `preferLabels` | 见 `config.json` | 精确匹配批准文案；一张卡有多个允许项时按优先级选一个 |
 | `denyLabels` | 拒绝 / 删除 / 取消等 | 添加要跳过的按钮文案；内置规则不会被覆盖 |
 | `rejectLabels` | `拒绝` / `不允许` / `Deny` / `Don't allow` | 确认卡的拒绝控件标记，不会被按下 |
-| `pressDelay` / `followDelay` | 都为 `[0.4, 1.2]` | 批准或切换前的等待范围（秒） |
+| `pressDelay` / `followDelay` | 都为 `[0.4, 1.2]` | 分别在按压、切入和切回前随机取值（秒）。等待结束后重新核对界面；即使设为零，仍至少间隔 120 毫秒重新读取。升级安装会保留旧配置中的数值。 |
 | `follow` / `switchBack` | 都为 `true` | 是否跟进徽标、是否恢复原会话 |
 | `followCooldown` / `followIdleBackoff` | `120` / `600` | 普通跟进与未发现卡片后的退避（秒） |
 | `attentionMarkers` | `需要注意` / `Needs attention` | 匹配侧边栏行的状态字段，不匹配会话标题 |
@@ -61,6 +61,8 @@ tail -f ~/Library/Logs/gemini-approve.log
 - `WindowRecovery.swift`：处理窗口缺失、后台恢复及恢复后的隐藏条件。
 - `Accessibility.swift`：读取真实 AX 树、订阅事件，并在实际发出动作前复查元素。
 - `gemini-approve.swift`：配置、命令行和单线程调度。
+
+`--verbose` 会记录 AX 扫描、发现徽标到切换复核、切换请求到确认选中、确认选中到首张可按卡片、发现卡片到按压复核及 AX 动作调用的耗时。没有待确认卡时不会产生按压阶段日志。
 
 `dump --all` 会打印当前窗口的辅助功能内容，可能包含私密会话，不要直接分享输出。若按钮名字没变但结构不再匹配，不应扩大 `allowLabels` 来绕过结构校验。
 

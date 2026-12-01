@@ -197,22 +197,37 @@ private final class Runner {
                 new.observe()
             }
             status("\(options.mode.rawValue) 启动 pid=\(app.processIdentifier) AXObserver=\(new.observing) dry-run=\(options.machine.dryRun)")
+            if options.verbose { log("时序配置：intervalMs=\(options.intervalMs) pressDelay=\(options.pressDelay) followDelay=\(options.followDelay)") }
         }
         guard let session else { return }
-        let snapshot = session.snapshot(activeWindowID: machine.activeWindowID)
+        let scanStartedAt = uptime()
+        let snapshot = session.snapshot(activeWindowID: machine.activeWindowID) { [machine] view in
+            machine.hasReadyApproval(in: view, now: uptime())
+        }
         let now = uptime()
+        let scanMs = Int((now - scanStartedAt) * 1_000)
         if options.verbose {
             let summary = snapshot.windows.map { windows in
                 "窗口=\(windows.count) 完整=\(windows.filter(\.complete).count) 选中会话=\(windows.compactMap(\.scope).count)"
                     + " 空闲输入框=\(windows.filter(\.composerEmpty).count) 确认卡=\(windows.reduce(0) { $0 + $1.cards.count })"
             } ?? "窗口列表不可读"
             let summaryWithIssues = session.readIssues.isEmpty ? summary : "\(summary) 诊断=\(session.readIssues.sorted().joined(separator: ","))"
-            if summaryWithIssues != lastSnapshotSummary { log("AX 快照：\(summaryWithIssues)"); lastSnapshotSummary = summaryWithIssues }
+            if summaryWithIssues != lastSnapshotSummary {
+                log("AX 快照：\(summaryWithIssues) 读取=\(scanMs)ms")
+                lastSnapshotSummary = summaryWithIssues
+            }
         }
         var step = machine.tick(snapshot, now: now, delay: options.delay)
         if let message = step.message { log(message) }
+        if options.verbose {
+            for timing in step.timings {
+                let elapsed = Int((now - timing.startedAt) * 1_000)
+                log("耗时：\(timing.stage.rawValue)=\(elapsed)ms（本轮 AX=\(scanMs)ms）")
+            }
+        }
         if let action = step.action {
             let failure: DispatchFailure?
+            let dispatchStartedAt = uptime()
             switch session.perform(action) {
             case .attempted(let result):
                 if options.verbose { log("AXPress 请求结果：\(result.rawValue)，等待界面证据") }
@@ -221,6 +236,9 @@ private final class Runner {
                 if options.verbose { log("AXPress 未执行：\(result.rawValue)") }
                 failure = .rejected
             case .stale: failure = .stale
+            }
+            if options.verbose {
+                log("耗时：AX 动作预检与调用=\(Int((uptime() - dispatchStartedAt) * 1_000))ms")
             }
             if let failure {
                 step = machine.dispatchFailed(action, reason: failure, now: uptime())
@@ -231,7 +249,7 @@ private final class Runner {
         if machine.idle { updateWindowless(snapshot, session: session, now: now) }
         // Polling and AX notifications only request observations; neither can
         // start an independent action stream or block this run loop with sleeps.
-        arm(after: step.rescan ? 0.06 : (machine.wakeInterval.map { min(options.interval, $0) } ?? options.interval))
+        arm(after: step.rescan ? 0.06 : machine.wakeInterval(now: uptime(), idleInterval: options.interval))
     }
 
     private func updateWindowless(_ snapshot: Snapshot, session: AccessibilitySession, now: Double) {
@@ -253,12 +271,17 @@ private final class Runner {
     }
 
     private func reopen(_ app: NSRunningApplication) -> Bool {
+        guard !app.isTerminated, !app.isActive else { return false }
+        if reopenViaAppleEvent(app) { return true }
+        return reopenViaLaunchServices(app)
+    }
+
+    private func reopenViaAppleEvent(_ app: NSRunningApplication) -> Bool {
         let target = NSAppleEventDescriptor(processIdentifier: app.processIdentifier)
         // Target this running PID, not the app bundle: a ⌘Q race must not relaunch Gemini.
-        // Do not prompt for an additional Automation permission in a LaunchAgent.
+        // Never prompt for Automation permission inside a LaunchAgent; fall through instead.
         guard AEDeterminePermissionToAutomateTarget(target.aeDesc, AEEventClass(kCoreEventClass),
-                                                     AEEventID(kAEReopenApplication), false) == noErr else {
-            log("未有后台重开窗口所需的自动化权限，保持等待")
+                                                    AEEventID(kAEReopenApplication), false) == noErr else {
             return false
         }
         let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEReopenApplication),
@@ -270,9 +293,29 @@ private final class Runner {
             _ = try event.sendEvent(options: [.noReply, .neverInteract], timeout: 1)
             return true
         } catch {
+            return false
+        }
+    }
+
+    /// LaunchServices 这条路径不需要任何 TCC 授权，`-g` 也不会把 Gemini 唤到前台；
+    /// 实测能恢复原窗口原会话。AppleEvent 被权限挡住时走这里。
+    private func reopenViaLaunchServices(_ app: NSRunningApplication) -> Bool {
+        guard !app.isTerminated, !app.isActive else { return false }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        task.arguments = app.bundleIdentifier.map { ["-g", "-b", $0] } ?? ["-g", "-a", "Gemini"]
+        do {
+            try task.run()
+            task.waitUntilExit()
+        } catch {
             log("后台重开窗口请求未发出")
             return false
         }
+        guard task.terminationStatus == 0 else {
+            log("后台重开窗口请求未发出（open 退出码 \(task.terminationStatus)）")
+            return false
+        }
+        return true
     }
 }
 

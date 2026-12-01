@@ -84,20 +84,35 @@ struct Delay {
     let navigation: Double
 }
 
+struct StepTiming {
+    enum Stage: String {
+        case switchRequest = "发现徽标→切换复核"
+        case arrival = "切换请求→选中目标"
+        case cardReady = "选中目标→首张可按卡片"
+        case pressRequest = "发现卡片→按压复核"
+    }
+
+    let stage: Stage
+    let startedAt: Double
+}
+
 struct Step {
     var action: Action? = nil
     var message: String? = nil
     var done = false
     var rescan = false
+    var timings: [StepTiming] = []
 }
 
 struct ApprovalMachine {
     private struct Trip {
         let origin: Scope
         let target: Scope
-        var end: Double
-        var ready: Double
-        var quietUntil: Double
+        let discoveredAt: Double
+        var switchRequestedAt: Double? = nil
+        var arrivedAt: Double? = nil
+        var end: Double = 0
+        var quietUntil: Double = 0
         var sawCard = false
         var stopAfterReturn = false
     }
@@ -105,8 +120,9 @@ struct ApprovalMachine {
     private struct PressPlan {
         let approval: Approval
         let presentation: Int?
-        let viewport: [Double]
+        let viewport: [Double]?
         let trip: Trip?
+        let discoveredAt: Double
         let due: Double
     }
 
@@ -132,14 +148,17 @@ struct ApprovalMachine {
     }
 
     private enum Suppression {
-        case retry(at: Double, viewport: [Double])
-        case untilGone(viewport: [Double]?, absentSince: Double?)
+        case retry(at: Double)
+        case untilGone(absentSince: Double?)
     }
 
     // The macOS adapter can spend up to five seconds reading a large tree. An
     // action still needs room for two complete observations, not just timer ticks.
     private static let refreshBudget = 6.0
     private static let verificationBudget = 12.0
+    // A second complete observation is still required even with zero user delay.
+    private static let recheckGap = 0.12
+    private static let activePoll = 0.15
 
     private let options: MachineOptions
     private var state: State = .idle
@@ -154,7 +173,24 @@ struct ApprovalMachine {
         return false
     }
 
-    var wakeInterval: Double? { idle ? nil : 0.15 }
+    func wakeInterval(now: Double, idleInterval: Double) -> Double {
+        let active = min(Self.activePoll, idleInterval)
+        switch state {
+        case .idle, .finished: return idleInterval
+        case .pressScheduled(let plan):
+            return scheduledWake(due: plan.due, now: now, active: active)
+        case .followScheduled(_, let due, _), .returnScheduled(_, let due, _):
+            return scheduledWake(due: due, now: now, active: active)
+        default: return active
+        }
+    }
+
+    private func scheduledWake(due: Double, now: Double, active: Double) -> Double {
+        // Aim at the scheduled instant instead of adding another poll period.
+        // A failed recheck retains ordinary active polling, not a busy loop.
+        let remaining = due - now
+        return remaining > 0 ? max(0.015, min(active, remaining)) : active
+    }
 
     var activeWindowID: Int? {
         switch state {
@@ -164,6 +200,12 @@ struct ApprovalMachine {
              .returnScheduled(let trip, _, _), .verifyingReturn(let trip, _): return trip.origin.window
         case .idle, .finished: return nil
         }
+    }
+
+    // Idle scanning can stop at the first eligible card in traversal order.
+    // Other window ids must still be returned as unobserved, not closed.
+    func hasReadyApproval(in window: WindowView, now: Double) -> Bool {
+        idle && window.complete && window.scope != nil && nextCard(window, now: now) != nil
     }
 
     // A verified --once survives loss of the AX session while restoring the view.
@@ -188,14 +230,14 @@ struct ApprovalMachine {
             for window in readable {
                 guard let card = nextCard(window, now: now) else { continue }
                 if options.dryRun {
-                    suppressed[card.card] = .untilGone(viewport: window.viewport, absentSince: nil)
+                    suppressed[card.card] = .untilGone(absentSince: nil)
                     if options.once { state = .finished }
                     return Step(message: "dry-run：发现可按的确认卡「\(card.label)」", done: options.once)
                 }
                 if schedulePress(card, in: window, trip: nil, now: now, delay: delay) { return Step() }
             }
             guard options.follow, !options.dryRun else { return Step() }
-            for window in readable where window.composerEmpty && now >= (navigationQuietUntil[window.id] ?? 0) {
+            for window in readable where now >= (navigationQuietUntil[window.id] ?? 0) {
                 guard let origin = window.scope, window.cards.isEmpty,
                       window.row(origin.conversation)?.actionable == true else { continue }
                 if let row = window.rows.first(where: { row in
@@ -204,8 +246,8 @@ struct ApprovalMachine {
                         && now >= (followAfter[target] ?? 0)
                 }) {
                     let target = Scope(window: window.id, conversation: row.id)
-                    let due = now + max(0.15, delay.navigation)
-                    let trip = Trip(origin: origin, target: target, end: 0, ready: 0, quietUntil: 0)
+                    let due = now + max(Self.recheckGap, delay.navigation)
+                    let trip = Trip(origin: origin, target: target, discoveredAt: now)
                     state = .followScheduled(trip, due: due, deadline: due + Self.refreshBudget)
                     return Step()
                 }
@@ -221,13 +263,14 @@ struct ApprovalMachine {
             if now >= plan.due + Self.refreshBudget { return resume(plan.trip, now: now) }
             guard let window = snapshot.window(scope.window), window.scope == scope, window.complete else { return Step() }
             let matches = window.cards.filter { $0.id == plan.approval.card }
+            let sameViewport = plan.viewport == nil || window.viewport == plan.viewport
             guard matches.count == 1, matches[0].approval == plan.approval,
-                  matches[0].presentation == plan.presentation, window.viewport == plan.viewport else {
+                  matches[0].presentation == plan.presentation, sameViewport else {
                 return resume(plan.trip, now: now)
             }
             guard now >= plan.due else { return Step() }
             state = .verifyingPress(PressAttempt(plan: plan, deadline: now + Self.verificationBudget))
-            return Step(action: .press(plan.approval))
+            return Step(action: .press(plan.approval), timings: [StepTiming(stage: .pressRequest, startedAt: plan.discoveredAt)])
 
         case .verifyingPress(var attempt):
             let plan = attempt.plan
@@ -245,7 +288,7 @@ struct ApprovalMachine {
             if let token = plan.presentation {
                 attempt.related.formUnion(cards.filter { $0.presentation == token && $0.id != card }.map(\.id))
             }
-            let sameViewport = window?.viewport == plan.viewport
+            let sameViewport = plan.viewport == nil || window?.viewport == plan.viewport
             // Scrolling, a recycled element, or a second identical card may all
             // make a still-pending confirmation look like it went away.
             if readable, !sameViewport || !attempt.related.isEmpty || (!exact.isEmpty && !matchingPresentation) {
@@ -261,7 +304,7 @@ struct ApprovalMachine {
             }
             if now >= attempt.deadline {
                 if matchingPresentation, attempt.continuous, sameViewport {
-                    suppressed[card] = .retry(at: now + 8, viewport: plan.viewport)
+                    suppressed[card] = .retry(at: now + 8)
                     return resume(plan.trip, now: now, message: "按压未确认：卡片仍在，退避后才重试")
                 }
                 suppressUncertain(attempt)
@@ -271,25 +314,36 @@ struct ApprovalMachine {
             state = .verifyingPress(attempt)
             return Step()
 
-        case let .followScheduled(trip, due, deadline):
+        case .followScheduled(var trip, let due, let deadline):
             if snapshot.lost(trip.origin) || now >= deadline { return reset() }
             guard let w = snapshot.window(trip.origin.window), w.complete, w.scope == trip.origin else { return Step() }
-            guard w.composerEmpty, w.cards.isEmpty, w.row(trip.origin.conversation)?.actionable == true,
+            guard w.cards.isEmpty, w.row(trip.origin.conversation)?.actionable == true,
                   let row = w.row(trip.target.conversation), row.attention, row.actionable else { return reset() }
             guard now >= due else { return Step() }
             followAfter[trip.target] = now + options.followCooldown
+            trip.switchRequestedAt = now
             state = .awaitingArrival(trip, deadline: now + Self.refreshBudget)
             return Step(action: .navigate(Navigation(from: trip.origin, to: trip.target.conversation, returning: false)),
-                        message: "尝试切到待处理会话")
+                        message: "尝试切到待处理会话", timings: [StepTiming(stage: .switchRequest, startedAt: trip.discoveredAt)])
 
         case let .awaitingArrival(trip, deadline):
             if let w = snapshot.window(trip.target.window), w.complete, w.scope == trip.target, now <= deadline {
                 var visit = trip
-                visit.ready = now + 0.35
+                visit.arrivedAt = now
                 visit.quietUntil = now + 4
                 visit.end = now + 20
                 state = .visiting(visit)
-                return Step(message: "已到达待处理会话")
+                // If Gemini already exposed the card on arrival, this is the
+                // first observation. Dispatch still needs an unchanged second one.
+                var timings = trip.switchRequestedAt.map { [StepTiming(stage: .arrival, startedAt: $0)] } ?? []
+                if let candidate = nextCard(w, now: now) {
+                    visit.sawCard = true
+                    let arrival = takeArrivalTiming(&visit)
+                    if schedulePress(candidate, in: w, trip: visit, now: now, delay: delay) {
+                        timings += arrival
+                    }
+                }
+                return Step(message: "已到达待处理会话", timings: timings)
             }
             if now >= deadline || (snapshot.lost(trip.origin) && snapshot.lost(trip.target)) {
                 deferNavigation(in: trip.origin.window, now: now)
@@ -301,30 +355,32 @@ struct ApprovalMachine {
             if snapshot.lost(trip.target) { return finish(trip, message: "会话已变化，不自动切回") }
             if let window = snapshot.window(trip.target.window), window.complete, window.scope == trip.target {
                 if !window.cards.isEmpty { trip.sawCard = true; state = .visiting(trip) }
-                if !trip.stopAfterReturn, now >= trip.ready, now < trip.end,
-                   let card = nextCard(window, now: now),
-                   schedulePress(card, in: window, trip: trip, now: now, delay: delay) { return Step() }
+                if !trip.stopAfterReturn, now < trip.end, let card = nextCard(window, now: now) {
+                    let timings = takeArrivalTiming(&trip)
+                    if schedulePress(card, in: window, trip: trip, now: now, delay: delay) { return Step(timings: timings) }
+                }
             }
             guard trip.stopAfterReturn || now >= min(trip.quietUntil, trip.end) else { return Step() }
             let retry = trip.sawCard ? options.followCooldown : max(options.followCooldown, options.followIdleBackoff)
             followAfter[trip.target] = now + retry
             let message = trip.sawCard ? nil : "目标未发现确认卡，延长自动切换退避"
             guard options.switchBack else { return finish(trip, message: message) }
-            let due = now + max(0.15, delay.navigation)
+            let due = now + max(Self.recheckGap, delay.navigation)
             state = .returnScheduled(trip, due: due, deadline: due + Self.refreshBudget)
             return Step(message: message)
 
         case let .returnScheduled(trip, due, deadline):
             if snapshot.lost(trip.target) || now >= deadline { return finish(trip, message: "未自动切回：原访问信息已变化或不可读") }
             guard let w = snapshot.window(trip.target.window), w.complete, w.scope == trip.target else { return Step() }
-            guard w.composerEmpty, w.row(trip.origin.conversation)?.actionable == true else {
+            guard w.row(trip.origin.conversation)?.actionable == true else {
                 return finish(trip, message: "未自动切回：输入框正在使用或原会话不可用")
             }
             // A late card belongs to the same visit. Don't leave before processing it.
             if !trip.stopAfterReturn, now < trip.end, let card = nextCard(w, now: now) {
                 var extended = trip
                 extended.sawCard = true
-                if schedulePress(card, in: w, trip: extended, now: now, delay: delay) { return Step() }
+                let timings = takeArrivalTiming(&extended)
+                if schedulePress(card, in: w, trip: extended, now: now, delay: delay) { return Step(timings: timings) }
             }
             guard now >= due else { return Step() }
             state = .verifyingReturn(trip, deadline: now + Self.refreshBudget)
@@ -351,7 +407,7 @@ struct ApprovalMachine {
         case let (.verifyingPress(attempt), .press(given)) where attempt.plan.approval == given:
             let plan = attempt.plan
             if reason == .rejected {
-                suppressed[given.card] = .retry(at: now + 8, viewport: plan.viewport)
+                suppressed[given.card] = .retry(at: now + 8)
                 return resume(plan.trip, now: now, message: "按压被辅助功能接口拒绝，退避后再检查")
             }
             // A stale dispatch could reflect a manual switch that came and went
@@ -368,7 +424,7 @@ struct ApprovalMachine {
 
     private mutating func suppressUncertain(_ attempt: PressAttempt) {
         for id in attempt.related.union([attempt.plan.approval.card]) {
-            suppressed[id] = .untilGone(viewport: attempt.plan.viewport, absentSince: nil)
+            suppressed[id] = .untilGone(absentSince: nil)
         }
     }
 
@@ -379,13 +435,12 @@ struct ApprovalMachine {
     }
 
     private func nextCard(_ w: WindowView, now: Double) -> Approval? {
-        guard options.dryRun || w.viewport != nil else { return nil }
         let counts = Dictionary(grouping: w.cards, by: \.id)
         return w.cards.compactMap(\.approval).first { approval in
             guard counts[approval.card]?.count == 1 else { return false }
             switch suppressed[approval.card] {
             case .none: return true
-            case .retry(let at, let viewport): return now >= at && w.viewport == viewport
+            case .retry(let at): return now >= at
             case .untilGone: return false
             }
         }
@@ -397,28 +452,36 @@ struct ApprovalMachine {
         navigationQuietUntil = navigationQuietUntil.filter { open.contains($0.key) && now < $0.value }
         followAfter = followAfter.filter { open.contains($0.key.window) && now < $0.value }
         for (card, suppression) in suppressed {
-            if !open.contains(card.scope.window) { suppressed.removeValue(forKey: card); continue }
-            let viewport: [Double]?
-            let since: Double?
+            guard open.contains(card.scope.window) else { suppressed.removeValue(forKey: card); continue }
+            // 只看窗口是否完整、会话是否还是原来那个；viewport 变化不再妨碍清理，
+            // 否则追加输出/滚动一次就会让同内容的卡片被永久静音。
+            guard let w = snapshot.window(card.scope.window), w.complete, w.scope == card.scope else { continue }
+            let present = w.cards.contains { $0.id == card }
             switch suppression {
-            case .retry(_, let expected): viewport = expected; since = nil
-            case .untilGone(let expected, let absent): viewport = expected; since = absent
+            case .retry(let at):
+                if !present || now >= at { suppressed.removeValue(forKey: card) }
+            case .untilGone(let since):
+                guard !present else {
+                    if since != nil { suppressed[card] = .untilGone(absentSince: nil) }
+                    continue
+                }
+                if let since, now - since >= 0.30 { suppressed.removeValue(forKey: card) }
+                else { suppressed[card] = .untilGone(absentSince: since ?? now) }
             }
-            guard let viewport, let w = snapshot.window(card.scope.window), w.complete, w.scope == card.scope,
-                  w.viewport == viewport, !w.cards.contains(where: { $0.id == card }) else {
-                if since != nil { suppressed[card] = .untilGone(viewport: viewport, absentSince: nil) }
-                continue
-            }
-            if let since, now - since >= 0.30 { suppressed.removeValue(forKey: card) }
-            else { suppressed[card] = .untilGone(viewport: viewport, absentSince: since ?? now) }
         }
     }
 
+    private func takeArrivalTiming(_ trip: inout Trip) -> [StepTiming] {
+        guard let arrivedAt = trip.arrivedAt else { return [] }
+        trip.arrivedAt = nil
+        return [StepTiming(stage: .cardReady, startedAt: arrivedAt)]
+    }
+
     private mutating func schedulePress(_ approval: Approval, in window: WindowView, trip: Trip?, now: Double, delay: Delay) -> Bool {
-        guard let viewport = window.viewport,
-              let card = window.cards.first(where: { $0.approval == approval }) else { return false }
-        state = .pressScheduled(PressPlan(approval: approval, presentation: card.presentation, viewport: viewport,
-                                         trip: trip, due: now + max(0.15, delay.press)))
+        // viewport 只是"界面没动过"的旁证；读不到就不当证据，不再当成拒按的理由。
+        guard let card = window.cards.first(where: { $0.approval == approval }) else { return false }
+        state = .pressScheduled(PressPlan(approval: approval, presentation: card.presentation, viewport: window.viewport,
+                                         trip: trip, discoveredAt: now, due: now + max(Self.recheckGap, delay.press)))
         return true
     }
 

@@ -75,15 +75,20 @@ private struct AXNodeRead {
 }
 
 private struct TreeReader {
+    private struct ViewportPart {
+        let rect: CGRect?
+        let bars: [CFTypeRef]
+    }
+
     var elements: [AXUIElement] = []
     var clips: [Int: [AXUIElement]] = [:]
     var issues = Set<String>()
     var reliable: Bool { issues.isEmpty }
-    var viewportKnown = true
-    var viewport: [Double] = []
+    private var viewportParts: [Int: ViewportPart] = [:]
     let maxDepth: Int
     let deadline: Double
     var includeDecorations = false
+    var measureViewport = false
 
     private mutating func withinBudget(_ depth: Int) -> Bool {
         if depth > maxDepth { issues.insert("tree-depth-limit"); return false }
@@ -93,7 +98,7 @@ private struct TreeReader {
     }
 
     mutating func read(_ element: AXUIElement, depth: Int = 0, clip: CGRect? = nil,
-                       clippingAncestors: [AXUIElement] = [], inSidebar: Bool = false, inRow: Bool = false) -> InterfaceNode? {
+                       clippingAncestors: [AXUIElement] = []) -> InterfaceNode? {
         guard withinBudget(depth) else { return nil }
         let info = AXNodeRead(element)
         issues.formUnion(info.problems)
@@ -101,27 +106,17 @@ private struct TreeReader {
         let key = elements.count
         elements.append(element)
         if info.role == "AXButton" { clips[key] = clippingAncestors }
-        let visible = info.rect.map { box in clip.map { $0.intersects(box) } ?? false } ?? false
+        let rect = info.rect
+        let visible = rect.map { box in clip.map { $0.intersects(box) } ?? false } ?? false
         var node = InterfaceNode(key: key, role: info.role, id: info.identifier, text: info.text,
                                  value: info.value, selected: info.selected,
                                  actionable: visible && info.enabled, focused: info.focused)
         if info.role == "AXSheet" || info.role == "AXDialog" { issues.insert("modal-window") }
         let clipsChildren = info.role == "AXWindow" || info.role == "AXScrollArea"
-        let nextClip = clipsChildren ? info.rect.map { bounds in clip.map { $0.intersection(bounds) } ?? bounds } : clip
+        let nextClip = clipsChildren ? rect.map { bounds in clip.map { $0.intersection(bounds) } ?? bounds } : clip
         let nextAncestors = clipsChildren ? clippingAncestors + [element] : clippingAncestors
-        // The sidebar outline is a separate scroll view; its movement is not a transcript change.
-        let sidebar = inSidebar || (info.role == "AXScrollArea" && info.children.contains {
-            readAX($0, "AXRole").1 as? String == "AXOutline"
-        })
-        if !sidebar && !inRow && (info.role == "AXWindow" || info.role == "AXScrollArea") {
-            if let rect = info.rect { viewport += [rect.minX, rect.minY, rect.width, rect.height] }
-            else { viewportKnown = false }
-            for index in [11, 12] {
-                guard let raw = info[index] else { continue }
-                guard let bar = axElement(raw), let number = readAX(bar, "AXValue").1 as? NSNumber,
-                      number.doubleValue.isFinite else { viewportKnown = false; continue }
-                viewport.append((number.doubleValue * 10_000).rounded() / 10_000)
-            }
+        if measureViewport && clipsChildren {
+            viewportParts[key] = ViewportPart(rect: rect, bars: [info[11], info[12]].compactMap { $0 })
         }
         // The model doesn't consume descendants of identified action buttons or
         // sidebar buttons. A diagnostic dump can still request the raw tree.
@@ -129,13 +124,34 @@ private struct TreeReader {
            info.identifier.hasPrefix("tab_stop_") || info.identifier.hasPrefix(InterfaceModel.sidebarPrefix) { return node }
         for child in info.children {
             guard withinBudget(depth + 1) else { break }
-            if let result = read(child, depth: depth + 1, clip: nextClip, clippingAncestors: nextAncestors, inSidebar: sidebar,
-                                 inRow: inRow || info.role == "AXRow") {
+            if let result = read(child, depth: depth + 1, clip: nextClip, clippingAncestors: nextAncestors) {
                 node.children.append(result)
             }
         }
         return node
     }
+
+    func viewport(of tree: InterfaceNode) -> [Double]? {
+        var values: [Double] = []
+        func append(_ node: InterfaceNode) -> Bool {
+            // Use roles from the captured tree instead of a second round of AX
+            // calls for every direct child of each scroll area.
+            if node.role == "AXRow" { return true }
+            if node.role == "AXScrollArea", node.children.contains(where: { $0.role == "AXOutline" }) { return true }
+            if let part = viewportParts[node.key] {
+                guard let rect = part.rect else { return false }
+                values += [rect.minX, rect.minY, rect.width, rect.height]
+                for raw in part.bars {
+                    guard uptime() < deadline, let bar = axElement(raw), let number = readAX(bar, "AXValue").1 as? NSNumber,
+                          number.doubleValue.isFinite else { return false }
+                    values.append((number.doubleValue * 10_000).rounded() / 10_000)
+                }
+            }
+            return node.children.allSatisfy(append)
+        }
+        return reliable && append(tree) && !values.isEmpty ? values : nil
+    }
+
 }
 
 private struct CapturedWindow {
@@ -238,7 +254,7 @@ final class AccessibilitySession {
 
     private let windowNotifications = ["AXLayoutChanged", "AXValueChanged", "AXSelectedRowsChanged", "AXUIElementDestroyed"]
 
-    func snapshot(activeWindowID: Int?) -> Snapshot {
+    func snapshot(activeWindowID: Int?, stopAfterCard: (WindowView) -> Bool = { _ in false }) -> Snapshot {
         captures.removeAll(keepingCapacity: true)
         readIssues.removeAll(keepingCapacity: true)
         let (status, raw) = readAX(root, "AXWindows")
@@ -266,17 +282,17 @@ final class AccessibilitySession {
         let ids = windows.map(\.id)
         let ordered = activeWindowID == nil ? scanOrder.idleOrder(ids) : ids
         var views: [WindowView] = []
-        for id in ordered {
+        for (index, id) in ordered.enumerated() {
             guard let element = byID[id] else { continue }
             if let activeWindowID, activeWindowID != id {
                 views.append(unobservedWindow(id))
                 continue
             }
-            var reader = TreeReader(maxDepth: depth, deadline: deadline)
+            var reader = TreeReader(maxDepth: depth, deadline: deadline, measureViewport: true)
             if let tree = reader.read(element) {
                 readIssues.formUnion(reader.issues)
                 let interpreted = InterfaceModel.interpret(tree, window: id, complete: reader.reliable,
-                                                            viewport: reader.viewportKnown ? reader.viewport : nil, policy: policy)
+                                                            viewport: reader.viewport(of: tree), policy: policy)
                 let capture = CapturedWindow(interpreted: interpreted, elements: reader.elements, clips: reader.clips)
                 var view = interpreted.view
                 // The sidebar and transcript are read sequentially. Verify that
@@ -299,6 +315,12 @@ final class AccessibilitySession {
                     }
                 }
                 views.append(view)
+                if activeWindowID == nil, stopAfterCard(view) {
+                    // Do not make a confirmed candidate wait behind an unrelated
+                    // large window before its second snapshot can be scheduled.
+                    views.append(contentsOf: ordered.dropFirst(index + 1).map(unobservedWindow))
+                    break
+                }
             } else {
                 readIssues.formUnion(reader.issues)
                 views.append(unobservedWindow(id))

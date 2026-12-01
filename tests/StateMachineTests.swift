@@ -27,14 +27,16 @@ private func window(_ id: Int = 1, selected: String? = source, cards: [CardView]
 
 private struct Simulation {
     var machine: ApprovalMachine
-    init(_ changes: (inout MachineOptions) -> Void = { _ in }) {
+    let delays: Delay
+    init(delays: Delay = delay, _ changes: (inout MachineOptions) -> Void = { _ in }) {
+        self.delays = delays
         var options = MachineOptions()
         changes(&options)
         machine = ApprovalMachine(options)
     }
     mutating func step(_ time: Double, _ w: WindowView...) -> Step { step(time, windows: w) }
     mutating func step(_ time: Double, windows: [WindowView]?) -> Step {
-        machine.tick(Snapshot(windows: windows), now: time, delay: delay)
+        machine.tick(Snapshot(windows: windows), now: time, delay: delays)
     }
 }
 
@@ -59,11 +61,15 @@ struct Tests {
             ("drain cards on target then verify restoration before once exits", visitAndReturn),
             ("failed or unobserved return ends once without claiming restoration", returnFailure),
             ("restart discards old press and navigation intents", sessionReset),
+            ("fast arrival reuses the observed card but requires a fresh scan", fastArrival),
+            ("late rendering starts the dwell when the card is actually observed", fastLateRendering),
+            ("sampled delays are honored for follow, press, and return", sampledDelays),
             ("late card takes priority over the planned return", lateCardBeforeRestore),
+            ("idle scan ends early only for cards the reducer can process", idleEarlyStop),
             ("closed or expensive window does not strand another window", competingWindows),
             ("seeded interleavings preserve dispatch boundaries", adversarialSnapshots),
             ("once survives process exit while restoring", finishedOnSessionEnd),
-            ("drafts prevent navigation and restoration", draftGuards),
+            ("drafts no longer block navigation or restoration", draftTolerant),
             ("no-card visit backs off even when badge flickers", noCardBackoff),
             ("dry-run never navigates or presses", dryRun),
             ("follow and return can be disabled independently", optionalFollowAndReturn),
@@ -152,8 +158,15 @@ struct Tests {
                 _ = s.step(14, w)
                 check(s.step(15, w).action == nil, "do not retry using the changed fingerprint")
             } else {
-                _ = s.step(13.5, w); _ = s.step(14, w); _ = s.step(15, window(cards: [original]))
-                check(s.step(15.5, window(cards: [original])).action == nil, "moving the viewport cannot clear suppression")
+                _ = s.step(13.5, w); _ = s.step(14, w)
+                check(s.step(15, w).action == nil, "a viewport change alone keeps the card suppressed")
+                // 卡片真的消失时，即使 viewport 已经不是原来那个，也必须解除静音；
+                // 否则同内容的卡片重跑后会被永久忽略。
+                _ = s.step(16, window(cards: []))
+                _ = s.step(16.5, window(cards: []))
+                _ = s.step(18, window(cards: [original], viewport: [0.9]))
+                check(s.step(18.6, window(cards: [original], viewport: [0.9])).action == .press(original.approval!),
+                      "a card that genuinely disappeared clears suppression even after scrolling")
             }
         }
     }
@@ -174,12 +187,9 @@ struct Tests {
     static func unknownViewport() {
         let c = card("A")
         var live = Simulation()
-        for time in [0.0, 0.6, 1.2] {
-            check(live.step(time, window(cards: [c], attention: true, viewport: nil)).action == nil && live.machine.idle,
-                  "do not submit an unverifiable press or leave an unresolved current card")
-        }
-        _ = live.step(2, window(cards: [c]))
-        check(live.step(2.5, window(cards: [c])).action == .press(c.approval!), "valid viewport resumes normal processing")
+        _ = live.step(0, window(cards: [c], attention: true, viewport: nil))
+        check(live.step(0.6, window(cards: [c], attention: true, viewport: nil)).action == .press(c.approval!),
+              "an unreadable viewport is missing evidence, not a reason to withhold a verified press")
         var dry = Simulation { $0.dryRun = true; $0.once = true }
         let found = dry.step(0, window(cards: [c], viewport: nil))
         check(found.done && found.action == nil, "diagnostic discovery may report cards without sending anything")
@@ -313,6 +323,61 @@ struct Tests {
               "matching row identifiers in the new process do not verify old navigation")
     }
 
+    static func fastArrival() {
+        var s = Simulation(delays: Delay(press: 0, navigation: 0))
+        let a = card("A", in: target, presentation: 17)
+        let origin = window(attention: true)
+        let destination = window(selected: target, cards: [a])
+        check(s.step(0, origin).action == nil, "can't navigate on the initial observation")
+        check(s.step(0.10, origin).action == nil, "keep a fresh-snapshot gap even with zero configured delay")
+        check(abs(s.machine.wakeInterval(now: 0.10, idleInterval: 0.7) - 0.02) < 0.001, "wake for the deadline instead of another poll")
+        let navigate = s.step(0.121, origin)
+        check(navigate.action == .navigate(Navigation(from: Scope(window: 1, conversation: source), to: target, returning: false)), "send once after recheck")
+        check(navigate.timings.first?.stage == .switchRequest && navigate.timings.first?.startedAt == 0, "measure from first badge observation")
+        let arrived = s.step(0.20, destination)
+        check(arrived.action == nil && arrived.timings.map(\.stage) == [.arrival, .cardReady], "arrival is already the first card observation, not permission to act")
+        check(s.step(0.30, destination).action == nil, "still wait for the second stable observation")
+        let press = s.step(0.321, destination)
+        check(press.action == .press(a.approval!) && press.timings.first?.startedAt == 0.20, "press on the first eligible recheck without a separate render sleep")
+        check(s.step(0.36, destination).action == nil, "verification prevents duplicate press")
+    }
+
+    static func fastLateRendering() {
+        let delays = Delay(press: 0.5, navigation: 0)
+        var s = Simulation(delays: delays)
+        let a = card("A", in: target, presentation: 17)
+        let empty = window(selected: target)
+        let destination = window(selected: target, cards: [a])
+        _ = s.step(0, window(attention: true)); _ = s.step(0.121, window(attention: true)); _ = s.step(0.20, empty)
+        check(s.step(0.50, empty).action == nil, "no card, no action")
+        let ready = s.step(0.62, destination)
+        check(ready.action == nil && ready.timings.first?.stage == .cardReady && ready.timings.first?.startedAt == 0.20,
+              "measure the wait for rendering separately")
+        check(s.step(0.90, destination).action == nil && s.step(1.121, destination).action == .press(a.approval!),
+              "existing configured delay is preserved and starts at the first valid card")
+    }
+
+    static func sampledDelays() {
+        // Use explicit samples on a monotonic timeline so it is testable without sleeps or RNG.
+        var s = Simulation(delays: Delay(press: 0.8, navigation: 0.6))
+        let origin = window(attention: true)
+        let a = card("A", in: target, presentation: 17)
+        let destination = window(selected: target, cards: [a])
+        let emptyDestination = window(selected: target)
+        _ = s.step(0, origin)
+        check(s.step(0.59, origin).action == nil && s.step(0.61, origin).action == .navigate(
+            Navigation(from: Scope(window: 1, conversation: source), to: target, returning: false)),
+              "follow honors the sampled navigation delay")
+        _ = s.step(0.80, destination)
+        check(s.step(1.59, destination).action == nil && s.step(1.61, destination).action == .press(a.approval!),
+              "arrival starts the sampled press delay without adding a fixed settle")
+        _ = s.step(1.7, emptyDestination); _ = s.step(2.05, emptyDestination)
+        _ = s.step(2.81, emptyDestination)
+        check(s.step(3.40, emptyDestination).action == nil && s.step(3.42, emptyDestination).action == .navigate(
+            Navigation(from: Scope(window: 1, conversation: target), to: source, returning: true)),
+              "return also honors the sampled navigation delay")
+    }
+
     static func lateCardBeforeRestore() {
         var s = Simulation()
         _ = s.step(0, window(attention: true)); _ = s.step(0.5, window(attention: true))
@@ -323,6 +388,21 @@ struct Tests {
         _ = s.step(6.3, window(selected: target)); _ = s.step(6.7, window(selected: target)); _ = s.step(7.5, window(selected: target))
         check(s.step(8, window(selected: target)).action == .navigate(Navigation(from: Scope(window: 1, conversation: target), to: source, returning: true)),
               "normal restore after the delayed card completes")
+    }
+
+    static func idleEarlyStop() {
+        let a = card("A")
+        var s = Simulation()
+        let ready = window(cards: [a])
+        check(!s.machine.hasReadyApproval(in: window(cards: [a, a]), now: 0), "ambiguity may not skip other windows")
+        check(!s.machine.hasReadyApproval(in: window(cards: [a], complete: false), now: 0), "partial snapshot cannot skip other windows")
+        check(s.machine.hasReadyApproval(in: ready, now: 0), "idle scan can yield an eligible window early")
+        _ = s.step(0, ready)
+        check(!s.machine.hasReadyApproval(in: ready, now: 0.1), "early stop only applies while idle")
+        let press = s.step(0.5, ready).action!
+        _ = s.machine.dispatchFailed(press, reason: .rejected, now: 0.6)
+        check(!s.machine.hasReadyApproval(in: ready, now: 1), "suppressed card must not starve other windows")
+        check(s.machine.hasReadyApproval(in: ready, now: 9), "expired cooldown does not block the quick path")
     }
 
     static func competingWindows() {
@@ -380,7 +460,7 @@ struct Tests {
                         pressCount += 1
                         let scope = approval.card.scope
                         let view = frames?.first { $0.id == scope.window }
-                        check(view?.scope == scope && view?.complete == true && view?.viewport != nil,
+                        check(view?.scope == scope && view?.complete == true,
                               "every press is bound to a current readable view")
                         let matches = view?.cards.filter { $0.id == approval.card } ?? []
                         check(matches.count == 1 && matches[0].approval == approval, "never send an ambiguous or unrelated press")
@@ -388,7 +468,7 @@ struct Tests {
                         navigationCount += 1
                         let view = frames?.first { $0.id == nav.from.window }
                         let row = view?.row(nav.to)
-                        check(view?.scope == nav.from && view?.complete == true && view?.composerEmpty == true
+                        check(view?.scope == nav.from && view?.complete == true
                               && row?.actionable == true && (nav.returning || row?.attention == true),
                               "every navigation is still eligible at dispatch")
                     }
@@ -411,14 +491,18 @@ struct Tests {
         check(s.machine.sessionEnded().done, "verified once must not start over on another PID")
     }
 
-    static func draftGuards() {
+    static func draftTolerant() {
+        // 需求：输入框里有未发送的草稿也照切，不再因为"可能正在打字"而放弃。
         var s = Simulation()
         _ = s.step(0, window(attention: true))
-        check(s.step(0.5, window(attention: true, draft: true)).action == nil, "draft typed after scheduling must cancel follow")
-        _ = s.step(1, window(attention: true)); _ = s.step(1.5, window(attention: true)); _ = s.step(2, window(selected: target))
-        _ = s.step(6.1, window(selected: target))
-        let draft = s.step(6.6, window(selected: target, draft: true))
-        check(draft.action == nil && draft.message?.contains("输入框") == true, "don't steal current view at restore time")
+        check(s.step(0.5, window(attention: true, draft: true)).action
+              == .navigate(Navigation(from: Scope(window: 1, conversation: source), to: target, returning: false)),
+              "a draft must not cancel a scheduled follow")
+        _ = s.step(1, window(selected: target, draft: true))
+        _ = s.step(5.2, window(selected: target, draft: true))
+        check(s.step(5.8, window(selected: target, draft: true)).action
+              == .navigate(Navigation(from: Scope(window: 1, conversation: target), to: source, returning: true)),
+              "restore the origin even while a draft is present")
     }
 
     static func noCardBackoff() {
