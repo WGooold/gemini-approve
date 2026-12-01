@@ -161,6 +161,9 @@ struct ApprovalMachine {
     private var state: State = .idle
     private var suppressed: [CardID: Suppression] = [:]
     private var followAfter: [Scope: Double] = [:]
+    /// 连续"切过去没看到卡"的次数：用来给等待中的会话逐级放慢复查，
+    /// 既不 10 分钟才看一次（真卡片会被晾着），也不每秒去抢视角。
+    private var emptyVisits: [Scope: Int] = [:]
     private var navigationQuietUntil: [Int: Double] = [:]
 
     init(_ options: MachineOptions) { self.options = options }
@@ -328,6 +331,7 @@ struct ApprovalMachine {
                 var timings = trip.switchRequestedAt.map { [StepTiming(stage: .arrival, startedAt: $0)] } ?? []
                 if let candidate = nextCard(w, now: now) {
                     visit.sawCard = true
+                    emptyVisits[trip.target] = 0
                     let arrival = takeArrivalTiming(&visit)
                     if schedulePress(candidate, in: w, trip: visit, now: now, delay: delay) {
                         timings += arrival
@@ -359,9 +363,12 @@ struct ApprovalMachine {
                 }
             }
             guard trip.stopAfterReturn || now >= min(trip.quietUntil, trip.end) else { return Step() }
-            let retry = trip.sawCard ? options.followCooldown : max(options.followCooldown, options.followIdleBackoff)
+            let attempt = emptyVisits[trip.target, default: 0]
+            let ladder = [30.0, 60.0, 120.0, max(120.0, options.followIdleBackoff)]
+            let retry = trip.sawCard ? options.followCooldown : ladder[min(attempt, ladder.count - 1)]
+            emptyVisits[trip.target] = trip.sawCard ? 0 : attempt + 1
             followAfter[trip.target] = now + retry
-            let message = trip.sawCard ? nil : "目标未发现确认卡，延长自动切换退避"
+            let message = trip.sawCard ? nil : "目标未发现确认卡，\(Int(retry)) 秒后再看"
             guard options.switchBack else { return finish(trip, message: message) }
             let due = now + max(Self.recheckGap, delay.navigation)
             state = .returnScheduled(trip, due: due, deadline: due + Self.refreshBudget)
@@ -443,6 +450,7 @@ struct ApprovalMachine {
         let open = Set(windows.map(\.id))
         navigationQuietUntil = navigationQuietUntil.filter { open.contains($0.key) && now < $0.value }
         followAfter = followAfter.filter { open.contains($0.key.window) && now < $0.value }
+        if emptyVisits.count > 32 { emptyVisits = emptyVisits.filter { open.contains($0.key.window) } }
         for (card, suppression) in suppressed {
             guard open.contains(card.scope.window) else { suppressed.removeValue(forKey: card); continue }
             // 只看窗口是否完整、会话是否还是原来那个；viewport 变化不再妨碍清理，

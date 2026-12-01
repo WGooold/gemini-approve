@@ -34,7 +34,7 @@ private struct Options {
     var policy = LabelPolicy()
     var mode = Mode.observe
     var windowless = Windowless.hide
-    var intervalMs = 700
+    var intervalMs = 3000
     var depth = 40
     var pressDelay = [0.4, 1.2]
     var followDelay = [0.4, 1.2]
@@ -84,6 +84,9 @@ private struct Options {
                 case "--follow-cooldown":
                     guard let n = Double(try value(arg)) else { throw UsageError("\(arg) 需要秒数") }
                     machine.followCooldown = n
+                case "--slow":
+                    i += 1
+                    slowThreshold = Double(args[i]) ?? 0.2
                 case "--interval-ms", "--depth":
                     guard let n = Int(try value(arg)) else { throw UsageError("\(arg) 需要整数") }
                     if arg == "--depth" { depth = n } else { intervalMs = n }
@@ -149,6 +152,10 @@ private final class Runner {
         log(message)
     }
 
+    /// 最近一次快照的耗时。AX 读得越慢，轮询就得越稀疏——否则会把
+    /// 对方拖到每次读 5 秒超时，形成"越读越慢"的正反馈。
+    private var lastScanSeconds: Double = 0
+
     private func arm(after delay: Double) {
         let requested = uptime() + delay
         guard requested < wakeAt else { return }
@@ -193,7 +200,7 @@ private final class Runner {
             let new = AccessibilitySession(application: app, policy: options.policy, depth: options.depth)
             session = new
             if options.mode == .observe {
-                new.onChange = { [weak self] in self?.arm(after: 0.06) }
+                new.onChange = { [weak self, weak new] in new?.invalidateObservation(); self?.arm(after: 0.06) }
                 new.observe()
             }
             status("\(options.mode.rawValue) 启动 pid=\(app.processIdentifier) AXObserver=\(new.observing) dry-run=\(options.machine.dryRun)")
@@ -247,9 +254,11 @@ private final class Runner {
         }
         if step.done { CFRunLoopStop(CFRunLoopGetCurrent()); return }
         if machine.idle { updateWindowless(snapshot, session: session, now: now) }
+        lastScanSeconds = max(0, now - scanStartedAt)
         // Polling and AX notifications only request observations; neither can
         // start an independent action stream or block this run loop with sleeps.
-        arm(after: step.rescan ? 0.06 : machine.wakeInterval(now: uptime(), idleInterval: options.interval))
+        let adaptiveIdle = max(options.interval, lastScanSeconds * 3)
+        arm(after: step.rescan ? 0.06 : machine.wakeInterval(now: uptime(), idleInterval: adaptiveIdle))
     }
 
     private func updateWindowless(_ snapshot: Snapshot, session: AccessibilitySession, now: Double) {

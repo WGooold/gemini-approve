@@ -508,12 +508,16 @@ struct Tests {
     static func noCardBackoff() {
         var s = Simulation { $0.followCooldown = 2; $0.followIdleBackoff = 20 }
         _ = s.step(0, window(attention: true)); _ = s.step(0.5, window(attention: true)); _ = s.step(1, window(selected: target))
-        check(s.step(5.1, window(selected: target)).message?.contains("延长") == true, "empty visit gets long cooldown")
+        check(s.step(5.1, window(selected: target)).message?.contains("目标未发现确认卡") == true,
+              "empty visit logs a bounded retry instead of going silent")
         _ = s.step(5.6, window(selected: target)); _ = s.step(6, window())
         _ = s.step(7, window(attention: true))
         check(s.step(7.5, window(attention: true)).action == nil, "badge flicker cannot reset backoff")
-        _ = s.step(26, window(attention: true))
-        check(s.step(26.5, window(attention: true)).action != nil, "eventually follow again")
+        // 阶梯退避：第一次空访问后 30 秒复查，而不是 10 分钟。
+        _ = s.step(34, window(attention: true))
+        check(s.step(34.6, window(attention: true)).action == nil, "still inside the first ladder step")
+        _ = s.step(36, window(attention: true))
+        check(s.step(36.6, window(attention: true)).action != nil, "follows again after the ladder delay")
     }
 
     static func dryRun() {

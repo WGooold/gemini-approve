@@ -1,5 +1,5 @@
 {
-  "intervalMs": 700,
+  "intervalMs": 3000,
   "maxDepth": 40,
   "allowLabels": [
     "允许",

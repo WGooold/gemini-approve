@@ -2,6 +2,9 @@ import Foundation
 import AppKit
 import ApplicationServices
 
+/// 单次节点读取超过这个秒数就打印出来，用于定位卡住 AX 的元素。
+var slowThreshold = 0.0
+
 let geminiBundleID = "com.google.GeminiMacOS"
 func geminiApps() -> [NSRunningApplication] {
     NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID).filter { !$0.isTerminated }
@@ -104,7 +107,12 @@ private struct TreeReader {
     mutating func read(_ element: AXUIElement, depth: Int = 0, clip: CGRect? = nil,
                        clippingAncestors: [AXUIElement] = []) -> InterfaceNode? {
         guard withinBudget(depth) else { return nil }
+        let started = uptime()
         let info = AXNodeRead(element)
+        let spent = uptime() - started
+        if slowThreshold > 0, spent > slowThreshold {
+            print("  [slow] \(String(format: "%.2f", spent))s depth=\(depth) role=\(info.role) id=\(info.identifier) problems=\(info.problems)")
+        }
         issues.formUnion(info.problems)
         if info.role.isEmpty { issues.insert("role-missing") }
         let key = elements.count
@@ -125,7 +133,11 @@ private struct TreeReader {
         // sidebar buttons. A diagnostic dump can still request the raw tree.
         if !includeDecorations && info.role == "AXButton",
            info.identifier.hasPrefix("tab_stop_") || info.identifier.hasPrefix(InterfaceModel.sidebarPrefix) { return node }
-        for child in info.children {
+        // 会话记录只会往后追加，最新的一轮（确认卡总在这里）在子节点末尾。
+        // Gemini 对每个消息组要 0.2~0.5 秒，正序读到卡片出现的位置常常已经超时，
+        // 所以会话滚动区倒序读：先看最新内容。
+        let children = info.role == "AXScrollArea" ? info.children.reversed() : info.children
+        for child in children {
             guard withinBudget(depth + 1) else { break }
             if let result = read(child, depth: depth + 1, clip: nextClip, clippingAncestors: nextAncestors) {
                 node.children.append(result)
@@ -215,6 +227,12 @@ final class AccessibilitySession {
     private var nextID = 1
     private var scanOrder = WindowScanOrder()
     private var captures: [Int: CapturedWindow] = [:]
+    /// 空闲时复用上一次完整观察：这里一次快照要 5 秒（Gemini 对消息组
+    /// 每问一次 AXChildren 要 0.2~0.5 秒），每 3 秒重读一次等于把 AX 拖死。
+    /// 任何 AX 通知都会作废缓存，所以界面真的变了会立刻重读。
+    private var cachedObservation: (at: Double, views: [WindowView], captures: [Int: CapturedWindow], issues: Set<String>)?
+    private var lastFullObservation: Double = 0
+    func invalidateObservation() { cachedObservation = nil }
     private var presentations: [(id: Int, window: Int, el: AXUIElement, seen: Double)] = []
     private var nextPresentation = 1
     private var observer: AXObserver?
@@ -258,6 +276,14 @@ final class AccessibilitySession {
     private let windowNotifications = ["AXLayoutChanged", "AXValueChanged", "AXSelectedRowsChanged", "AXUIElementDestroyed"]
 
     func snapshot(activeWindowID: Int?, stopAfterCard: (WindowView) -> Bool = { _ in false }) -> Snapshot {
+        // 通知可能每 100ms 来一次，而一次全量读要 5 秒。两秒内一律复用上次观察，
+        // 否则读盘速度永远追不上通知速度，等于把 Gemini 的 AX 服务拖死。
+        if activeWindowID == nil, let cached = cachedObservation,
+           uptime() - lastFullObservation < 2.0 || uptime() - cached.at < 15 {
+            captures = cached.captures
+            readIssues = cached.issues
+            return Snapshot(windows: cached.views)
+        }
         captures.removeAll(keepingCapacity: true)
         readIssues.removeAll(keepingCapacity: true)
         let (status, raw) = readAX(root, "AXWindows")
@@ -329,6 +355,8 @@ final class AccessibilitySession {
                 views.append(unobservedWindow(id))
             }
         }
+        lastFullObservation = uptime()
+        if activeWindowID == nil { cachedObservation = (uptime(), views, captures, readIssues) }
         return Snapshot(windows: views)
     }
 
