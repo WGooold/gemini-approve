@@ -4,6 +4,13 @@ import ApplicationServices
 
 /// 单次节点读取超过这个秒数就打印出来，用于定位卡住 AX 的元素。
 var slowThreshold = 0.0
+/// 打印派生动作被拒的具体原因（--verbose 时开）。
+var dispatchTrace = false
+
+private func staleReason(_ why: String) -> AXDispatch {
+    if dispatchTrace { print("  [stale] \(why)") }
+    return .stale
+}
 
 let geminiBundleID = "com.google.GeminiMacOS"
 func geminiApps() -> [NSRunningApplication] {
@@ -29,6 +36,13 @@ private func frame(_ position: CFTypeRef?, _ size: CFTypeRef?) -> CGRect? {
           origin.x.isFinite, origin.y.isFinite, extent.width.isFinite, extent.height.isFinite,
           extent.width > 0, extent.height > 0 else { return nil }
     return CGRect(origin: origin, size: extent)
+}
+
+/// 重读时只要求"这张卡里还有同名允许按钮"，不再要求正文逐字一致：
+/// 卡片会因为流式输出而改写，逐字比对会把正常按压全部判成过期。
+private func hasApprovalButton(_ node: InterfaceNode, label: String) -> Bool {
+    if node.role == "AXButton", node.id == "tab_stop_" + label { return true }
+    return node.children.contains { hasApprovalButton($0, label: label) }
 }
 
 private let axAttributes = ["AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue", "AXChildren",
@@ -105,7 +119,7 @@ private struct TreeReader {
     }
 
     mutating func read(_ element: AXUIElement, depth: Int = 0, clip: CGRect? = nil,
-                       clippingAncestors: [AXUIElement] = []) -> InterfaceNode? {
+                       clippingAncestors: [AXUIElement] = [], inTranscript: Bool = false) -> InterfaceNode? {
         guard withinBudget(depth) else { return nil }
         let started = uptime()
         let info = AXNodeRead(element)
@@ -133,14 +147,22 @@ private struct TreeReader {
         // sidebar buttons. A diagnostic dump can still request the raw tree.
         if !includeDecorations && info.role == "AXButton",
            info.identifier.hasPrefix("tab_stop_") || info.identifier.hasPrefix(InterfaceModel.sidebarPrefix) { return node }
-        // 会话记录只会往后追加，最新的一轮（确认卡总在这里）在子节点末尾。
-        // Gemini 对每个消息组要 0.2~0.5 秒，正序读到卡片出现的位置常常已经超时，
-        // 所以会话滚动区倒序读：先看最新内容。
-        let children = info.role == "AXScrollArea" ? info.children.reversed() : info.children
-        for child in children {
+        // 判断这一层是不是"会话正文"：滚动区且子节点里没有边栏大纲。
+        let isSidebar = info.role == "AXScrollArea" && info.children.contains { readAX($0, "AXRole").1 as? String == "AXOutline" }
+        let entersTranscript = !inTranscript && info.role == "AXScrollArea" && !isSidebar
+        let transcript = inTranscript || entersTranscript
+        // 会话记录只会往后追加，最新一轮（确认卡在这里）在子节点末尾。Gemini 对每个
+        // 消息组要 0.2~0.5 秒，正序读常常在到达它之前就超时，所以正文一律倒序：
+        // 先读最新内容，读到带确认按钮的那一枝就停下，不再读更老的消息。
+        let ordered = transcript ? Array(info.children.reversed()) : info.children
+        for child in ordered {
             guard withinBudget(depth + 1) else { break }
-            if let result = read(child, depth: depth + 1, clip: nextClip, clippingAncestors: nextAncestors) {
+            if let result = read(child, depth: depth + 1, clip: nextClip, clippingAncestors: nextAncestors,
+                                 inTranscript: transcript) {
                 node.children.append(result)
+                // 只在"消息"这一层停止：卡片所在的那一轮要整条读完，
+                // 否则会漏掉同组的拒绝按钮，整张卡就判定不出可批准项。
+                if entersTranscript, result.hasApproval { break }
             }
         }
         return node
@@ -245,7 +267,7 @@ final class AccessibilitySession {
         self.policy = policy
         self.depth = depth
         root = AXUIElementCreateApplication(application.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 0.25)
+        AXUIElementSetMessagingTimeout(root, 1.0)
     }
 
     func observe() {
@@ -304,7 +326,8 @@ final class AccessibilitySession {
             }
         }
         let now = uptime()
-        let deadline = now + 5
+        // 从最新消息往前读，3 秒足够覆盖卡片可能出现的最近几轮；读久了既占 AX 又容易和界面变化打架。
+        let deadline = now + 3
         let open = Set(windows.map(\.id))
         presentations.removeAll { !open.contains($0.window) || now - $0.seen > 10 }
         let byID = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, $0.el) })
@@ -371,35 +394,37 @@ final class AccessibilitySession {
         // complete 只表示"这棵树读得齐不齐"。它不该决定能不能按下：
         // Gemini 会稳定地对某些 AXGroup 报 AXChildren:-25200，若据此拒绝，
         // 确认卡永远不会被按。真正的证据是下面这份重新读取的卡片正文。
-        guard AXIsProcessTrusted(), !application.isTerminated, let window = captures[scope.window],
-              window.selectionIs(scope) else { return .stale }
+        guard AXIsProcessTrusted() else { return staleReason("未获授权") }
+        guard !application.isTerminated else { return staleReason("应用已退出") }
+        guard let window = captures[scope.window] else { return staleReason("没有窗口捕获") }
+        guard window.selectionIs(scope) else { return staleReason("当前会话不是目标") }
         let key: Int
         switch action {
         case .press(let approval):
-            guard let binding = window.interpreted.approvalKeys[approval.card] else { return .stale }
+            guard let binding = window.interpreted.approvalKeys[approval.card] else { return staleReason("卡片没有绑定允许按钮") }
             key = binding.button
             var latest = TreeReader(maxDepth: 12, deadline: uptime() + 0.35)
             guard let body = latest.read(window.elements[binding.body]),
-                  InterfaceModel.cardBody(body) == approval.card.body,
+                  hasApprovalButton(body, label: approval.label),
                   latest.elements.contains(where: { CFEqual($0, window.elements[key]) }),
                   latest.elements.contains(where: { CFEqual($0, window.elements[binding.reject]) }),
                   let rejectID = readAX(window.elements[binding.reject], "AXIdentifier").1 as? String,
                   rejectID.hasPrefix("tab_stop_"), policy.reject.contains(LabelPolicy.label(String(rejectID.dropFirst("tab_stop_".count))))
-            else { return .stale }
+            else { return staleReason("重读卡片校验失败") }
         case .navigate(let navigation):
-            guard let found = window.interpreted.rowKeys[navigation.to] else { return .stale }
+            guard let found = window.interpreted.rowKeys[navigation.to] else { return staleReason("侧边栏没有目标会话") }
             key = found
         }
         let button = window.elements[key]
         let info = AXNodeRead(button)
-        guard window.actionable(key, info: info) else { return .stale }
+        guard window.actionable(key, info: info) else { return staleReason("按钮不可用或不在可见区") }
         switch action {
         case .press(let approval):
-            guard policy.approvalLabel(id: info.identifier, text: info.text) == approval.label else { return .stale }
+            guard policy.approvalLabel(id: info.identifier, text: info.text) == approval.label else { return staleReason("按钮文案与计划不符") }
         case .navigate(let n):
-            guard info.identifier == n.to, n.returning || policy.needsAttention(info.text) else { return .stale }
+            guard info.identifier == n.to, n.returning || policy.needsAttention(info.text) else { return staleReason("目标行不再需要注意") }
         }
-        guard window.selectionIs(scope), !application.isTerminated, AXIsProcessTrusted() else { return .stale }
+        guard window.selectionIs(scope), !application.isTerminated, AXIsProcessTrusted() else { return staleReason("派生瞬间会话已变") }
         let status = AXUIElementPerformAction(button, kAXPressAction as CFString)
         switch status {
         case .actionUnsupported, .notImplemented, .illegalArgument, .invalidUIElement, .apiDisabled:

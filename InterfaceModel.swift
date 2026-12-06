@@ -50,6 +50,13 @@ struct InterfaceNode {
     var actionable = false
     var focused = false
     var children: [InterfaceNode] = []
+
+    /// 这一枝里是否有"确认卡按钮"（tab_stop_* 且不是模型选择器）。
+    /// 用于在会话正文里找到卡片后停止继续读更老的消息。
+    var hasApproval: Bool {
+        if role == "AXButton", id.hasPrefix("tab_stop_"), id != "tab_stop_model_selector" { return true }
+        return children.contains(where: \.hasApproval)
+    }
 }
 
 struct InterpretedWindow {

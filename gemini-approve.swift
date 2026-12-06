@@ -139,6 +139,15 @@ private final class Runner {
     init(_ options: Options) { self.options = options; machine = ApprovalMachine(options.machine) }
 
     func run() {
+        // 看门狗：计时器因为任何原因丢了（Timer 未生效、被 invalidate、状态机提前 return），
+        // 15 秒内也要重新跑一轮，避免进程安静地停在那里什么也不做。
+        Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.timer?.isValid != true {
+                self.wakeAt = .infinity
+                self.update()
+            }
+        }
         arm(after: 0.001)
         CFRunLoopRun()
         session?.stop()
@@ -155,13 +164,16 @@ private final class Runner {
     /// 最近一次快照的耗时。AX 读得越慢，轮询就得越稀疏——否则会把
     /// 对方拖到每次读 5 秒超时，形成"越读越慢"的正反馈。
     private var lastScanSeconds: Double = 0
+    private var lastSummaryAt: Double = 0
 
     private func arm(after delay: Double) {
-        let requested = uptime() + delay
-        guard requested < wakeAt else { return }
+        let wait = max(0.001, delay)
+        let requested = uptime() + wait
+        // 已经有一个更早的计时器就让它跑；否则一律重新排。
+        if let timer, timer.isValid, requested >= wakeAt - 0.001 { return }
         timer?.invalidate()
         wakeAt = requested
-        timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.wakeAt = .infinity
             self.update()
@@ -204,7 +216,7 @@ private final class Runner {
                 new.observe()
             }
             status("\(options.mode.rawValue) 启动 pid=\(app.processIdentifier) AXObserver=\(new.observing) dry-run=\(options.machine.dryRun)")
-            if options.verbose { log("时序配置：intervalMs=\(options.intervalMs) pressDelay=\(options.pressDelay) followDelay=\(options.followDelay)") }
+            if options.verbose { dispatchTrace = true; log("时序配置：intervalMs=\(options.intervalMs) pressDelay=\(options.pressDelay) followDelay=\(options.followDelay)") }
         }
         guard let session else { return }
         let scanStartedAt = uptime()
@@ -219,9 +231,11 @@ private final class Runner {
                     + " 空闲输入框=\(windows.filter(\.composerEmpty).count) 确认卡=\(windows.reduce(0) { $0 + $1.cards.count })"
             } ?? "窗口列表不可读"
             let summaryWithIssues = session.readIssues.isEmpty ? summary : "\(summary) 诊断=\(session.readIssues.sorted().joined(separator: ","))"
-            if summaryWithIssues != lastSnapshotSummary {
+            // 变化时立刻打；长时间不变也每 30 秒打一次，便于判断"是真的没事做"还是"卡住了"。
+            if summaryWithIssues != lastSnapshotSummary || now - lastSummaryAt > 30 {
                 log("AX 快照：\(summaryWithIssues) 读取=\(scanMs)ms")
                 lastSnapshotSummary = summaryWithIssues
+                lastSummaryAt = now
             }
         }
         var step = machine.tick(snapshot, now: now, delay: options.delay)
@@ -344,6 +358,7 @@ private enum Main {
 
     static func main() {
         setvbuf(stdout, nil, _IONBF, 0)
+if let raw = ProcessInfo.processInfo.environment["GEMINI_APPROVE_SLOW"], let value = Double(raw) { slowThreshold = value }
         let args = Array(CommandLine.arguments.dropFirst())
         if args.contains("--help") || args.contains("-h") { print(help); return }
         do {
