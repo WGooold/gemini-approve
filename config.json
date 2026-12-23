@@ -4,6 +4,7 @@
   "allowLabels": [
     "允许",
     "允许一次",
+    "在此对话中允许",
     "允许在此对话中使用",
     "始终允许",
     "Allow",
@@ -28,6 +29,7 @@
     "Uninstall"
   ],
   "preferLabels": [
+    "在此对话中允许",
     "允许在此对话中使用",
     "Allow for this chat",
     "始终允许",

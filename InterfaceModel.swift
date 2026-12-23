@@ -1,9 +1,9 @@
 import Foundation
 
 struct LabelPolicy {
-    var allow = ["允许", "允许一次", "允许在此对话中使用", "始终允许", "Allow", "Allow once", "Allow for this chat", "Always allow"]
+    var allow = ["允许", "允许一次", "在此对话中允许", "允许在此对话中使用", "始终允许", "Allow", "Allow once", "Allow for this chat", "Always allow"]
     var deny = ["拒绝", "不允许", "取消", "删除", "移除", "卸载", "重置", "Deny", "Don't allow", "Cancel", "Delete", "Remove", "Reset", "Uninstall"]
-    var prefer = ["允许在此对话中使用", "Allow for this chat", "始终允许", "Always allow", "允许一次", "Allow once", "允许", "Allow"]
+    var prefer = ["在此对话中允许", "允许在此对话中使用", "Allow for this chat", "始终允许", "Always allow", "允许一次", "Allow once", "允许", "Allow"]
     var reject = ["拒绝", "不允许", "Deny", "Don't allow"]
     var attention = ["需要注意", "Needs attention"]
 

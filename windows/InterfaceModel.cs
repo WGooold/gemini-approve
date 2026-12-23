@@ -8,7 +8,7 @@ namespace GeminiApprove
     {
         public List<string> Allow = new List<string>
         {
-            "允许", "允许一次", "允许在此对话中使用", "始终允许",
+            "允许", "允许一次", "在此对话中允许", "允许在此对话中使用", "始终允许",
             "Allow", "Allow once", "Allow for this chat", "Always allow"
         };
 
@@ -20,7 +20,7 @@ namespace GeminiApprove
 
         public List<string> Prefer = new List<string>
         {
-            "允许在此对话中使用", "Allow for this chat",
+            "在此对话中允许", "允许在此对话中使用", "Allow for this chat",
             "始终允许", "Always allow",
             "允许一次", "Allow once",
             "允许", "Allow"
