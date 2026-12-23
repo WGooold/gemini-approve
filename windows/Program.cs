@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -231,11 +232,30 @@ namespace GeminiApprove
     {
         private static readonly Stopwatch Clock = Stopwatch.StartNew();
 
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        private static void EnableHighDpi()
+        {
+            try
+            {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+                if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+            }
+            catch { }
+            try { SetProcessDPIAware(); }
+            catch { }
+        }
+
         private static double Uptime() { return Clock.Elapsed.TotalSeconds; }
 
         [STAThread]
         public static int Main(string[] args)
         {
+            EnableHighDpi();
             try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
 
             string logPath = Environment.GetEnvironmentVariable("GEMINI_APPROVE_LOG");
@@ -429,6 +449,7 @@ namespace GeminiApprove
                           " 完整=" + snapshot.Windows.Count(w => w.Complete) +
                           " 选中会话=" + snapshot.Windows.Count(w => w.Scope != null) +
                           " 空闲输入框=" + snapshot.Windows.Count(w => w.ComposerEmpty) +
+                          " 待处理=" + snapshot.Windows.Sum(w => w.Rows != null ? w.Rows.Count(r => r.Attention) : 0) +
                           " 确认卡=" + snapshot.Windows.Sum(w => w.Cards.Count)
                         : "窗口列表不可读";
                     if (session.ReadIssues.Count > 0)

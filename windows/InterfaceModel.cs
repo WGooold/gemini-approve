@@ -310,7 +310,13 @@ namespace GeminiApprove
 
     public static class InterfaceModel
     {
+        public const string GeminiOriginPrefix = "https://gemini.google.com/";
         public const string ConversationUrlPrefix = "https://gemini.google.com/app/";
+
+        private static readonly HashSet<string> TopLevelSidebarRoutes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "/app", "/agent", "/library", "/scheduled", "/customize", "/gems/view"
+        };
 
         private static readonly HashSet<string> ContainerTypes = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -347,6 +353,30 @@ namespace GeminiApprove
             if (q >= 0) rest = rest.Substring(0, q);
             rest = rest.Trim();
             return string.IsNullOrEmpty(rest) ? null : rest;
+        }
+
+        public static string ExtractRouteKey(string url, out bool isConversation)
+        {
+            isConversation = false;
+            string convId = ExtractConversationId(url);
+            if (convId != null)
+            {
+                isConversation = true;
+                return convId;
+            }
+            if (string.IsNullOrEmpty(url)) return null;
+            if (!url.StartsWith(GeminiOriginPrefix, StringComparison.OrdinalIgnoreCase)) return null;
+            string path = url.Substring(GeminiOriginPrefix.Length - 1);
+            int q = path.IndexOfAny(new[] { '?', '#' });
+            if (q >= 0) path = path.Substring(0, q);
+            if (path.Length > 1 && path.EndsWith("/", StringComparison.Ordinal))
+                path = path.Substring(0, path.Length - 1);
+            path = path.Trim();
+            if (TopLevelSidebarRoutes.Contains(path))
+            {
+                return "route:" + path.ToLowerInvariant();
+            }
+            return null;
         }
 
         private static bool IsSidebarNode(InterfaceNode node)

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Automation;
@@ -9,12 +11,37 @@ namespace GeminiApprove
 {
     public sealed class UiaSession : IDisposable
     {
+        private const uint PW_RENDERFULLCONTENT = 0x00000002;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WinRect
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out WinRect lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+
         private readonly LabelPolicy _policy;
         private readonly int _maxDepth;
         private readonly Dictionary<int, AutomationElement> _elements = new Dictionary<int, AutomationElement>();
         private readonly Dictionary<int, InterpretedWindow> _lastWindows = new Dictionary<int, InterpretedWindow>();
         private readonly List<AutomationElement> _observedRoots = new List<AutomationElement>();
         private StructureChangedEventHandler _structureHandler;
+        private Bitmap _captureBitmap;
+        private byte[] _patchBuffer;
         private int _nextKey = 1;
         private bool _observing;
 
@@ -76,6 +103,28 @@ namespace GeminiApprove
             return result;
         }
 
+        private static AutomationElement FindGeminiWebDocument(AutomationElement win)
+        {
+            AutomationElement fallback = null;
+            AutomationElementCollection docs = win.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+
+            for (int i = 0; i < docs.Count; i++)
+            {
+                AutomationElement d = docs[i];
+                try
+                {
+                    string val = GetValue(d) ?? "";
+                    if (val.StartsWith("https://gemini.google.com", StringComparison.OrdinalIgnoreCase))
+                        return d;
+                    if (fallback == null && !val.StartsWith("app://", StringComparison.OrdinalIgnoreCase))
+                        fallback = d;
+                }
+                catch { }
+            }
+            return fallback;
+        }
+
         public void StartObserving(List<AutomationElement> windows)
         {
             StopObserving();
@@ -134,8 +183,7 @@ namespace GeminiApprove
                 AutomationElement doc = null;
                 try
                 {
-                    doc = win.FindFirst(TreeScope.Descendants,
-                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+                    doc = FindGeminiWebDocument(win);
                 }
                 catch (Exception ex)
                 {
@@ -154,23 +202,71 @@ namespace GeminiApprove
             return new Snapshot { Windows = views };
         }
 
+        private sealed class ScannedRow
+        {
+            public RowView View;
+            public bool IsConversation;
+            public bool IsActive;
+            public System.Windows.Rect Bounds;
+        }
+
         /// <summary>
         /// Fast, chat-length-independent UIA snapshot:
-        /// Queries Hyperlinks (sidebar), Edits (composer), and Buttons (confirmation cards)
-        /// via native UIA FindAll so long conversations never hit a tree node budget.
+        /// Queries Edits (composer), Hyperlinks (sidebar + offscreen PrintWindow badge check),
+        /// and Buttons (confirmation cards) without hitting a tree node budget.
         /// </summary>
         private InterpretedWindow InspectDocumentFast(AutomationElement doc, int hwnd)
         {
             TreeWalker walker = TreeWalker.ControlViewWalker;
             string docName = "";
+            string docUrl = "";
             try { docName = doc.Current.Name ?? ""; } catch { }
+            try { docUrl = GetValue(doc) ?? ""; } catch { }
 
-            var rows = new List<RowView>();
+            bool docIsConv;
+            string docRouteKey = InterfaceModel.ExtractRouteKey(docUrl, out docIsConv);
+
+            // 1. Composer state (evaluated first so unseeded route:/app rows know if a draft is being typed)
+            bool composerEmpty = false;
+            bool composerBlank = true;
+            try
+            {
+                bool windowForeground = GetForegroundWindow() == new IntPtr(hwnd);
+                AutomationElementCollection edits = doc.FindAll(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
+                AutomationElement composerEl = null;
+                for (int i = 0; i < edits.Count; i++)
+                {
+                    try
+                    {
+                        string ecls = edits[i].Current.ClassName ?? "";
+                        if (ecls.IndexOf("ql-editor", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            ecls.IndexOf("textarea", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            composerEl = edits[i];
+                            break;
+                        }
+                    }
+                    catch { }
+                }
+                if (composerEl == null && edits.Count == 1) composerEl = edits[0];
+                if (composerEl != null)
+                {
+                    var cur = composerEl.Current;
+                    string cls = cur.ClassName ?? "";
+                    string val = GetValue(composerEl);
+                    composerBlank = cls.IndexOf("ql-blank", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    string.IsNullOrEmpty((val ?? "").Trim());
+                    composerEmpty = composerBlank && !(windowForeground && cur.HasKeyboardFocus);
+                }
+            }
+            catch { }
+
+            var scannedRows = new List<ScannedRow>();
             var rowKeys = new Dictionary<string, int>(StringComparer.Ordinal);
-            var selectedIds = new List<string>();
             var rowIdCounts = new Dictionary<string, int>(StringComparer.Ordinal);
 
-            // 1. Sidebar conversation rows (Hyperlinks with /app/<id>)
+            // 2. Sidebar conversation rows (/app/<id>) and top-level navigation routes (/app, /agent, etc.)
             try
             {
                 AutomationElementCollection links = doc.FindAll(TreeScope.Descendants,
@@ -182,40 +278,58 @@ namespace GeminiApprove
                     try
                     {
                         string val = GetValue(link);
-                        string convId = InterfaceModel.ExtractConversationId(val);
-                        if (convId == null) continue;
+                        bool isConversation;
+                        string routeKey = InterfaceModel.ExtractRouteKey(val, out isConversation);
+                        if (routeKey == null) continue;
 
                         int cnt;
-                        rowIdCounts.TryGetValue(convId, out cnt);
-                        rowIdCounts[convId] = cnt + 1;
+                        rowIdCounts.TryGetValue(routeKey, out cnt);
+                        rowIdCounts[routeKey] = cnt + 1;
 
                         AutomationElement.AutomationElementInformation cur = link.Current;
                         string cls = cur.ClassName ?? "";
                         bool isActive = cls.IndexOf("is-active", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                         cls.IndexOf("mdc-list-item--activated", StringComparison.OrdinalIgnoreCase) >= 0;
 
-                        var badgeTexts = new List<string>();
-                        if (!string.IsNullOrEmpty(cur.Name)) badgeTexts.Add(cur.Name);
-                        if (!string.IsNullOrEmpty(cur.HelpText)) badgeTexts.Add(cur.HelpText);
-                        CollectDirectTexts(walker, link, badgeTexts);
-                        try
+                        bool uiaAttention = false;
+                        System.Windows.Rect bounds = System.Windows.Rect.Empty;
+                        if (isConversation)
                         {
-                            AutomationElement parent = walker.GetParent(link);
-                            if (parent != null) CollectDirectTexts(walker, parent, badgeTexts);
+                            var badgeTexts = new List<string>();
+                            if (!string.IsNullOrEmpty(cur.Name)) badgeTexts.Add(cur.Name);
+                            if (!string.IsNullOrEmpty(cur.HelpText)) badgeTexts.Add(cur.HelpText);
+                            CollectDirectTexts(walker, link, badgeTexts);
+                            try
+                            {
+                                AutomationElement parent = walker.GetParent(link);
+                                if (parent != null) CollectDirectTexts(walker, parent, badgeTexts);
+                            }
+                            catch { }
+                            uiaAttention = _policy.NeedsAttention(badgeTexts);
+
+                            try { bounds = cur.BoundingRectangle; }
+                            catch { bounds = System.Windows.Rect.Empty; }
                         }
-                        catch { }
 
                         int key = _nextKey++;
                         _elements[key] = link;
-                        rowKeys[convId] = key;
+                        rowKeys[routeKey] = key;
 
-                        rows.Add(new RowView
+                        bool actionable = cur.IsEnabled && !cur.IsOffscreen &&
+                                          (isConversation || !string.Equals(routeKey, "route:/app", StringComparison.Ordinal) || composerBlank);
+
+                        scannedRows.Add(new ScannedRow
                         {
-                            Id = convId,
-                            Attention = _policy.NeedsAttention(badgeTexts),
-                            Actionable = cur.IsEnabled && !cur.IsOffscreen
+                            View = new RowView
+                            {
+                                Id = routeKey,
+                                Attention = uiaAttention,
+                                Actionable = actionable
+                            },
+                            IsConversation = isConversation,
+                            IsActive = isActive,
+                            Bounds = bounds
                         });
-                        if (isActive) selectedIds.Add(convId);
                     }
                     catch { }
                 }
@@ -223,37 +337,59 @@ namespace GeminiApprove
             catch (Exception ex) { ReadIssues.Add("links:" + ex.GetType().Name); }
 
             // Deduplicate rows
-            var uniqueRows = rows.Where(r => rowIdCounts.ContainsKey(r.Id) && rowIdCounts[r.Id] == 1).ToList();
-            string currentSelection = null;
-            if (selectedIds.Count == 1 && rowIdCounts.ContainsKey(selectedIds[0]) && rowIdCounts[selectedIds[0]] == 1)
-            {
-                currentSelection = selectedIds[0];
-            }
-            else if (uniqueRows.Count == 0 && !string.IsNullOrEmpty(docName))
-            {
-                currentSelection = "doc:" + docName.Trim();
-            }
+            var uniqueScanned = scannedRows
+                .Where(r => rowIdCounts.ContainsKey(r.View.Id) && rowIdCounts[r.View.Id] == 1)
+                .ToList();
 
-            // 2. Composer state
-            bool composerEmpty = false;
-            try
+            // 2b. Windows Electron Gemini hides trailing status badges (<remy-goal-status-badge> / .soft-badge-dot)
+            // from UIA via aria-hidden="true". Inspect background PrintWindow pixels without stealing focus.
+            var badgeCandidates = uniqueScanned
+                .Where(r => r.IsConversation && !r.IsActive && r.View.Actionable && !r.View.Attention &&
+                            !r.Bounds.IsEmpty && !double.IsInfinity(r.Bounds.Left) &&
+                            r.Bounds.Width > 0 && r.Bounds.Height > 0)
+                .ToList();
+
+            if (badgeCandidates.Count > 0)
             {
-                AutomationElementCollection edits = doc.FindAll(TreeScope.Descendants,
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
-                if (edits.Count == 1)
+                WinRect winRect;
+                if (TryCaptureWindowBitmap(new IntPtr(hwnd), out winRect))
                 {
-                    AutomationElement ed = edits[0];
-                    var cur = ed.Current;
-                    if (!cur.HasKeyboardFocus)
+                    for (int i = 0; i < badgeCandidates.Count; i++)
                     {
-                        string cls = cur.ClassName ?? "";
-                        string val = GetValue(ed);
-                        composerEmpty = cls.IndexOf("ql-blank", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                        string.IsNullOrEmpty(val);
+                        ScannedRow sr = badgeCandidates[i];
+                        if (HasTrailingAttentionBadge(_captureBitmap, winRect, sr.Bounds))
+                        {
+                            sr.View.Attention = true;
+                        }
                     }
                 }
             }
-            catch { }
+
+            var uniqueRows = uniqueScanned.Select(r => r.View).ToList();
+            var activeRows = uniqueScanned.Where(r => r.IsActive).ToList();
+
+            string currentSelection = null;
+            if (activeRows.Count == 1)
+            {
+                string activeId = activeRows[0].View.Id;
+                // Require URL and sidebar .is-active to agree when URL has a known route key,
+                // avoiding transient torn frames mid-navigation.
+                if (string.IsNullOrEmpty(docRouteKey) || string.Equals(docRouteKey, activeId, StringComparison.Ordinal))
+                {
+                    currentSelection = activeId;
+                }
+            }
+            else if (activeRows.Count == 0)
+            {
+                if (!string.IsNullOrEmpty(docRouteKey))
+                {
+                    currentSelection = docRouteKey;
+                }
+                else if (uniqueRows.Count == 0 && !string.IsNullOrEmpty(docName))
+                {
+                    currentSelection = "doc:" + docName.Trim();
+                }
+            }
 
             // 3. Confirmation cards via Buttons
             var cards = new List<CardView>();
@@ -395,7 +531,6 @@ namespace GeminiApprove
                     List<string> body = ExtractContainerBody(walker, container.Element);
                     if (body.Count == 0)
                     {
-                        // Walk one level higher (e.g. model-response-message-content) if banner itself has no text
                         try
                         {
                             AutomationElement parent = walker.GetParent(container.Element);
@@ -405,7 +540,6 @@ namespace GeminiApprove
                     }
                     if (body.Count == 0)
                     {
-                        // Fallback to runtime id so card identity is still stable and unique
                         body.Add("banner:" + container.RuntimeKey);
                     }
 
@@ -452,6 +586,180 @@ namespace GeminiApprove
                 RowKeys = rowKeys,
                 ApprovalKeys = bindings
             };
+        }
+
+        private bool TryCaptureWindowBitmap(IntPtr hwnd, out WinRect winRect)
+        {
+            winRect = new WinRect();
+            try
+            {
+                if (hwnd == IntPtr.Zero || IsIconic(hwnd))
+                {
+                    ReadIssues.Add("window:minimized");
+                    return false;
+                }
+
+                if (!GetWindowRect(hwnd, out winRect))
+                {
+                    ReadIssues.Add("window:rect");
+                    return false;
+                }
+
+                int w = winRect.Right - winRect.Left;
+                int h = winRect.Bottom - winRect.Top;
+                if (w < 200 || h < 200 || w > 16384 || h > 16384)
+                {
+                    ReadIssues.Add("window:bounds");
+                    return false;
+                }
+
+                if (_captureBitmap == null || _captureBitmap.Width != w || _captureBitmap.Height != h)
+                {
+                    if (_captureBitmap != null) _captureBitmap.Dispose();
+                    _captureBitmap = new Bitmap(w, h, PixelFormat.Format32bppRgb);
+                }
+
+                bool ok = false;
+                using (Graphics g = Graphics.FromImage(_captureBitmap))
+                {
+                    IntPtr hdc = g.GetHdc();
+                    try
+                    {
+                        ok = PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT);
+                        if (!ok) ok = PrintWindow(hwnd, hdc, 0);
+                    }
+                    finally
+                    {
+                        g.ReleaseHdc(hdc);
+                    }
+                }
+
+                if (!ok)
+                {
+                    ReadIssues.Add("printwin:failed");
+                    return false;
+                }
+
+                // Sanity-check that DWM actually rendered non-zero pixels (not screen-locked blank surface)
+                Color p1 = _captureBitmap.GetPixel(Math.Min(40, w - 1), Math.Min(100, h - 1));
+                Color p2 = _captureBitmap.GetPixel(Math.Min(160, w - 1), Math.Min(200, h - 1));
+                Color p3 = _captureBitmap.GetPixel(Math.Min(300, w - 1), Math.Min(300, h - 1));
+                if ((p1.R | p1.G | p1.B | p2.R | p2.G | p2.B | p3.R | p3.G | p3.B) == 0)
+                {
+                    ReadIssues.Add("printwin:blank");
+                    return false;
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ReadIssues.Add("printwin:" + ex.GetType().Name);
+                return false;
+            }
+        }
+
+        private bool HasTrailingAttentionBadge(Bitmap bmp, WinRect winRect, System.Windows.Rect rowBounds)
+        {
+            if (bmp == null) return false;
+
+            int rx = (int)Math.Round(rowBounds.Left - winRect.Left);
+            int ry = (int)Math.Round(rowBounds.Top - winRect.Top);
+            int rw = (int)Math.Round(rowBounds.Width);
+            int rh = (int)Math.Round(rowBounds.Height);
+
+            if (rw < 100 || rh < 18 || rh > 140) return false;
+            if (rx < 0 || ry < 0 || rx + rw > bmp.Width || ry + rh > bmp.Height) return false;
+
+            int padRight = Math.Max(4, (int)Math.Round(rh * 0.14));
+            int spanW = Math.Max(28, (int)Math.Round(rh * 1.15));
+            int xEnd = Math.Min(bmp.Width, rx + rw - padRight);
+            int xStart = Math.Max(Math.Max(0, rx), xEnd - spanW);
+
+            int padY = Math.Max(2, (int)Math.Round(rh * 0.08));
+            int yStart = Math.Max(0, ry + padY);
+            int yEnd = Math.Min(bmp.Height, ry + rh - padY);
+
+            int patchW = xEnd - xStart;
+            int patchH = yEnd - yStart;
+            if (patchW < 12 || patchH < 12) return false;
+
+            BitmapData bd = null;
+            int stride;
+            int totalBytes;
+            try
+            {
+                bd = bmp.LockBits(new Rectangle(xStart, yStart, patchW, patchH), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+                stride = Math.Abs(bd.Stride);
+                totalBytes = stride * patchH;
+                if (_patchBuffer == null || _patchBuffer.Length < totalBytes)
+                {
+                    _patchBuffer = new byte[Math.Max(totalBytes, 16384)];
+                }
+                Marshal.Copy(bd.Scan0, _patchBuffer, 0, totalBytes);
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (bd != null)
+                {
+                    try { bmp.UnlockBits(bd); }
+                    catch { }
+                }
+            }
+
+            // Sample 5 points along the top interior strip of the row (localY = 0) to determine median row background
+            int[] rs = new int[5];
+            int[] gs = new int[5];
+            int[] bs = new int[5];
+            for (int s = 0; s < 5; s++)
+            {
+                int sx = Math.Min(patchW - 1, Math.Max(0, ((s + 1) * patchW) / 6));
+                int off = sx * 4;
+                bs[s] = _patchBuffer[off];
+                gs[s] = _patchBuffer[off + 1];
+                rs[s] = _patchBuffer[off + 2];
+            }
+            Array.Sort(rs);
+            Array.Sort(gs);
+            Array.Sort(bs);
+            int bgR = rs[2];
+            int bgG = gs[2];
+            int bgB = bs[2];
+
+            int scanY0 = Math.Max(1, (int)(patchH * 0.12));
+            int scanY1 = Math.Min(patchH - 1, (int)Math.Ceiling(patchH * 0.88));
+            int accentPixels = 0;
+
+            for (int y = scanY0; y <= scanY1; y++)
+            {
+                int rowOff = y * stride;
+                for (int x = 0; x < patchW; x++)
+                {
+                    int off = rowOff + x * 4;
+                    int b = _patchBuffer[off];
+                    int g = _patchBuffer[off + 1];
+                    int r = _patchBuffer[off + 2];
+
+                    int diff = Math.Abs(r - bgR) + Math.Abs(g - bgG) + Math.Abs(b - bgB);
+                    if (diff < 55) continue;
+
+                    int maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                    int minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                    if ((maxC - minC) >= 65)
+                    {
+                        accentPixels++;
+                    }
+                }
+            }
+
+            // Scale minimum badge pixel area with DPI row height:
+            // rh=32 (100%) -> 15 px; rh=40 (125%) -> 24 px; rh=48 (150%) -> 35 px (actual 12x12 dot = 120 px)
+            int minAccentPixels = Math.Max(10, (int)Math.Round(rh * rh * 0.015));
+            return accentPixels >= minAccentPixels;
         }
 
         private sealed class AncestorInfo
@@ -624,6 +932,12 @@ namespace GeminiApprove
             {
                 AutomationElement.AutomationElementInformation cur = link.Current;
                 if (!cur.IsEnabled || cur.IsOffscreen) return DispatchFailure.Stale;
+
+                bool isConv;
+                string liveKey = InterfaceModel.ExtractRouteKey(GetValue(link), out isConv);
+                if (!string.Equals(liveKey, nav.To, StringComparison.Ordinal))
+                    return DispatchFailure.Stale;
+
                 return InvokeElement(link);
             }
             catch (ElementNotAvailableException)
@@ -683,8 +997,7 @@ namespace GeminiApprove
                 AutomationElement doc = null;
                 try
                 {
-                    doc = win.FindFirst(TreeScope.Descendants,
-                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+                    doc = FindGeminiWebDocument(win);
                 }
                 catch { }
 
@@ -698,7 +1011,8 @@ namespace GeminiApprove
                       " complete=" + iw.View.Complete +
                       " composerEmpty=" + iw.View.ComposerEmpty +
                       " rows=" + iw.View.Rows.Count +
-                      " cards=" + iw.View.Cards.Count);
+                      " cards=" + iw.View.Cards.Count +
+                      (ReadIssues.Count > 0 ? " issues=" + string.Join(",", ReadIssues.OrderBy(x => x)) : ""));
 
                 foreach (RowView r in iw.View.Rows)
                 {
@@ -751,6 +1065,12 @@ namespace GeminiApprove
         public void Dispose()
         {
             StopObserving();
+            if (_captureBitmap != null)
+            {
+                try { _captureBitmap.Dispose(); }
+                catch { }
+                _captureBitmap = null;
+            }
         }
     }
 }

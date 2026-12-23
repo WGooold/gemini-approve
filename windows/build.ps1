@@ -32,6 +32,7 @@ $CommonArgs = @(
     "/r:$UiaClient",
     "/r:$UiaTypes",
     "/r:$WinBase",
+    '/r:System.Drawing.dll',
     '/r:System.Web.Extensions.dll'
 )
 

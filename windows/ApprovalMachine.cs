@@ -137,6 +137,7 @@ namespace GeminiApprove
 
         private readonly Dictionary<CardID, Suppression> _suppressed = new Dictionary<CardID, Suppression>();
         private readonly Dictionary<Scope, double> _followAfter = new Dictionary<Scope, double>();
+        private readonly Dictionary<Scope, double> _followClearableAt = new Dictionary<Scope, double>();
         private readonly Dictionary<Scope, int> _emptyVisits = new Dictionary<Scope, int>();
         private readonly Dictionary<int, double> _navigationQuietUntil = new Dictionary<int, double>();
 
@@ -212,6 +213,7 @@ namespace GeminiApprove
             _trip = null;
             _suppressed.Clear();
             _followAfter.Clear();
+            _followClearableAt.Clear();
             _emptyVisits.Clear();
             _navigationQuietUntil.Clear();
             return new Step();
@@ -347,13 +349,14 @@ namespace GeminiApprove
                         if (now < _due) return new Step();
 
                         _followAfter[trip.Target] = now + _options.FollowCooldown;
+                        _followClearableAt[trip.Target] = now + 3.0;
                         trip.SwitchRequestedAt = now;
                         _deadline = now + RefreshBudget;
                         _state = StateKind.AwaitingArrival;
                         var step = new Step
                         {
                             Action = MachineAction.Navigate(new Navigation { From = trip.Origin, To = trip.Target.Conversation, Returning = false }),
-                            Message = "尝试切到待处理会话"
+                            Message = "尝试切到待处理会话 [" + trip.Target.Conversation + "]"
                         };
                         step.Timings.Add(new StepTiming { Stage = "发现徽标→切换复核", StartedAt = trip.DiscoveredAt });
                         return step;
@@ -375,7 +378,7 @@ namespace GeminiApprove
                             trip.End = now + 20.0;
                             _state = StateKind.Visiting;
 
-                            var step = new Step { Message = "已到达待处理会话" };
+                            var step = new Step { Message = "已到达待处理会话 [" + trip.Target.Conversation + "]" };
                             if (trip.SwitchRequestedAt.HasValue)
                                 step.Timings.Add(new StepTiming { Stage = "切换请求→选中目标", StartedAt = trip.SwitchRequestedAt.Value });
 
@@ -394,8 +397,9 @@ namespace GeminiApprove
                         if (now >= _deadline || (snapshot.Lost(trip.Origin) && snapshot.Lost(trip.Target)))
                         {
                             _followAfter[trip.Target] = now + 20.0;
+                            _followClearableAt[trip.Target] = now + 3.0;
                             DeferNavigation(trip.Origin.Window, now);
-                            return Reset("未确认到达目标，结束本次切换");
+                            return Reset("未确认到达目标，结束本次切换 [" + trip.Target.Conversation + "]");
                         }
                         return new Step();
                     }
@@ -431,6 +435,7 @@ namespace GeminiApprove
                         double retry = trip.SawCard ? _options.FollowCooldown : ladder[Math.Min(attemptCount, ladder.Length - 1)];
                         _emptyVisits[trip.Target] = trip.SawCard ? 0 : attemptCount + 1;
                         _followAfter[trip.Target] = now + retry;
+                        _followClearableAt[trip.Target] = now + 3.0;
                         string msg = trip.SawCard ? null : "目标未发现确认卡，" + (int)retry + " 秒后再看";
                         if (!_options.SwitchBack) return Finish(trip, msg);
 
@@ -553,8 +558,30 @@ namespace GeminiApprove
 
             foreach (int k in _navigationQuietUntil.Keys.Where(k => !open.Contains(k) || now >= _navigationQuietUntil[k]).ToList())
                 _navigationQuietUntil.Remove(k);
-            foreach (Scope k in _followAfter.Keys.Where(k => !open.Contains(k.Window) || now >= _followAfter[k]).ToList())
-                _followAfter.Remove(k);
+            foreach (Scope k in _followClearableAt.Keys.Where(k => !open.Contains(k.Window)).ToList())
+                _followClearableAt.Remove(k);
+            foreach (Scope k in _followAfter.Keys.ToList())
+            {
+                if (!open.Contains(k.Window) || now >= _followAfter[k])
+                {
+                    _followAfter.Remove(k);
+                    _followClearableAt.Remove(k);
+                    continue;
+                }
+                double clearAt;
+                if (_followClearableAt.TryGetValue(k, out clearAt) && now < clearAt) continue;
+                WindowView w = snapshot.Window(k.Window);
+                if (w != null && w.Complete && w.Scope != null && w.Scope != k)
+                {
+                    RowView r = w.Row(k.Conversation);
+                    if (r != null && !r.Attention)
+                    {
+                        _followAfter.Remove(k);
+                        _followClearableAt.Remove(k);
+                        _emptyVisits.Remove(k);
+                    }
+                }
+            }
             if (_emptyVisits.Count > 32)
             {
                 foreach (Scope k in _emptyVisits.Keys.Where(k => !open.Contains(k.Window)).ToList())
