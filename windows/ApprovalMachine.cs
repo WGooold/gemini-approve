@@ -419,9 +419,9 @@ namespace GeminiApprove
                         double quietUntil;
                         if (_navigationQuietUntil.TryGetValue(w.Id, out quietUntil) && now < quietUntil) continue;
                         Scope origin = w.Scope;
-                        if (origin == null || w.Cards.Count > 0) continue;
+                        if (origin == null || w.Cards.Count > 0 || NextContinue(w, now) != null) continue;
                         RowView originRow = w.Row(origin.Conversation);
-                        if (originRow == null || !originRow.Actionable) continue;
+                        if (_options.SwitchBack && (originRow == null || !originRow.Actionable)) continue;
 
                         RowView targetRow = w.Rows.FirstOrDefault(r =>
                         {
@@ -626,9 +626,10 @@ namespace GeminiApprove
                         if (w == null || w.Scope != trip.Origin) return new Step();
                         RowView originRow = w.Row(trip.Origin.Conversation);
                         RowView targetRow = w.Row(trip.Target.Conversation);
+                        bool originEligible = !_options.SwitchBack || (originRow != null && originRow.Actionable);
                         bool targetEligible = targetRow != null && targetRow.Actionable &&
                                               (trip.IsCompletionCheck ? !targetRow.InProgress : targetRow.Attention);
-                        if (w.Cards.Count > 0 || originRow == null || !originRow.Actionable || !targetEligible)
+                        if (w.Cards.Count > 0 || NextContinue(w, now) != null || !originEligible || !targetEligible)
                         {
                             if (trip.IsCompletionCheck)
                                 _pendingCompletionChecks.RemoveAll(s => s == trip.Target);

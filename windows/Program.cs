@@ -600,6 +600,8 @@ namespace GeminiApprove
                     status(options.Mode.ToString().ToLowerInvariant() + " 启动 windows=" + windows.Count +
                            " UIAObserver=" + session.Observing +
                            " dry-run=" + options.Machine.DryRun +
+                           " follow=" + options.Machine.Follow +
+                           " switch-back=" + options.Machine.SwitchBack +
                            " auto-continue=" + options.Machine.AutoContinue +
                            " min-run=" + (int)machine.EffectiveMinRunSeconds + "s" + sampleInfo +
                            (string.IsNullOrEmpty(options.ConfigPath) ? "" : " config=" + options.ConfigPath));

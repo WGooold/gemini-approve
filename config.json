@@ -58,7 +58,7 @@
     1.2
   ],
   "follow": true,
-  "switchBack": true,
+  "switchBack": false,
   "followCooldown": 120,
   "followIdleBackoff": 600,
   "windowlessRecovery": "hide",
