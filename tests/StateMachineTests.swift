@@ -18,11 +18,11 @@ private func card(_ body: String, in conversation: String = source, window: Int 
 
 private func window(_ id: Int = 1, selected: String? = source, cards: [CardView] = [],
                     attention: Bool = false, otherAttention: Bool = false, draft: Bool = false, complete: Bool = true,
-                    viewport: [Double]? = [1]) -> WindowView {
+                    viewport: [Double]? = [1], isGenerating: Bool = false, continuePrompt: ContinuePrompt? = nil) -> WindowView {
     WindowView(id: id, selection: selected, complete: complete, composerEmpty: !draft, rows: [
         RowView(id: source, attention: false, actionable: true), RowView(id: target, attention: attention, actionable: true),
         RowView(id: other, attention: otherAttention, actionable: true),
-    ], cards: cards, viewport: viewport)
+    ], cards: cards, viewport: viewport, isGenerating: isGenerating, continuePrompt: continuePrompt)
 }
 
 private struct Simulation {
@@ -80,6 +80,10 @@ struct Tests {
             ("unreadable card body marks absence evidence incomplete", bodyUnavailable),
             ("card fingerprint preserves sequence and repeated fragments", bodyOrder),
             ("parsed AX tree drives a complete synthetic approval", parsedApprovalFlow),
+            ("auto-continue schedules, verifies, respects cooldown and guards", autoContinueFlow),
+            ("interface model detects step-limit assistant messages safely", autoContinueInterfaceParsing),
+            ("completion check follows finished background task once", completionCheckFollowFlow),
+            ("adaptive minRunSeconds uses bounded sliding-window median", adaptiveMinRunThreshold),
         ]
         for (name, run) in tests { run(); print("PASS \(name)") }
         print("\(tests.count) tests passed")
@@ -471,6 +475,8 @@ struct Tests {
                         check(view?.scope == nav.from
                               && row?.actionable == true && (nav.returning || row?.attention == true),
                               "every navigation is still eligible at dispatch")
+                    case .sendContinue:
+                        fatalError("unexpected continue in default adversarial test")
                     }
                     let outcome = rng.draw(6)
                     if outcome < 2 { _ = s.machine.dispatchFailed(action, reason: outcome == 0 ? .stale : .rejected, now: time) }
@@ -639,5 +645,230 @@ struct Tests {
             let a = InterfaceModel.interpret(fixture, window: 1, complete: true, viewport: [1], policy: LabelPolicy())
             check(a.view.cards.allSatisfy { $0.approval == nil }, "ambiguous or unverified action exposed")
         }
+    }
+
+    static func autoContinueFlow() {
+        let scope = Scope(window: 1, conversation: source)
+        let prompt1 = ContinuePrompt(scope: scope, body: ["已达到单轮步骤上限，请回复「继续」"])
+        let prompt2 = ContinuePrompt(scope: scope, body: ["再次达到步数上限，请回复继续"])
+        let intent1 = ContinueIntent(prompt: prompt1, message: "继续")
+        let intent2 = ContinueIntent(prompt: prompt2, message: "继续")
+
+        var s = Simulation(delays: Delay(press: 0.4, navigation: 0.4, sendContinue: 1.0)) {
+            $0.autoContinue = true
+            $0.continueMessage = "继续"
+            $0.continueCooldown = 10
+            $0.continueMaxConsecutive = 2
+        }
+
+        let c = card("A")
+        _ = s.step(0, window(cards: [c], continuePrompt: prompt1))
+        check(s.step(0.5, window(cards: [c], continuePrompt: prompt1)).action == .press(c.approval!),
+              "approval card must preempt auto-continue")
+        _ = s.step(0.7, window()); _ = s.step(1.1, window())
+
+        _ = s.step(2.0, window(continuePrompt: prompt1))
+        check(s.step(2.5, window(draft: true, continuePrompt: prompt1)).action == nil,
+              "non-empty or focused composer cancels auto-continue")
+        check(s.machine.idle, "cancelled continue returns to idle")
+
+        _ = s.step(3.0, window(continuePrompt: prompt1))
+        check(s.step(3.5, window(continuePrompt: prompt1)).action == nil, "wait for continue delay")
+        check(s.step(4.1, window(continuePrompt: prompt1)).action == .sendContinue(intent1),
+              "dispatch auto-continue after stable recheck")
+        check(s.step(4.3, window(isGenerating: true)).message == nil, "first generating sample starts confirm window")
+        let confirmed = s.step(4.7, window(isGenerating: true))
+        check(confirmed.message?.contains("已自动发送「继续」") == true, "confirmed auto-continue")
+
+        _ = s.step(10.0, window(continuePrompt: prompt2))
+        check(s.step(11.5, window(continuePrompt: prompt2)).action == nil, "cooldown blocks early continue")
+
+        _ = s.step(15.0, window(continuePrompt: prompt2))
+        check(s.step(16.1, window(continuePrompt: prompt2)).action == .sendContinue(intent2),
+              "second auto-continue allowed after cooldown")
+        _ = s.step(16.3, window(isGenerating: true))
+        _ = s.step(16.7, window(isGenerating: true))
+
+        let prompt3 = ContinuePrompt(scope: scope, body: ["第三次步骤上限，请回复继续"])
+        _ = s.step(30.0, window(continuePrompt: prompt3))
+        check(s.step(31.5, window(continuePrompt: prompt3)).action == nil, "maxConsecutive cap stops runaway loops")
+
+        var dry = Simulation { $0.autoContinue = true; $0.dryRun = true; $0.once = true }
+        let dryStep = dry.step(0, window(continuePrompt: prompt1))
+        check(dryStep.done && dryStep.action == nil && dryStep.message?.contains("dry-run") == true,
+              "dry-run reports auto-continue candidate without sending")
+    }
+
+    static func autoContinueInterfaceParsing() {
+        var policy = LabelPolicy()
+        policy.autoContinue.enabled = true
+
+        func makeTree(newestRow: InterfaceNode, stopButton: Bool = false, sidebarInProgress: Bool = false) -> InterfaceNode {
+            let sidebarText = sidebarInProgress ? ["“任务”，进行中"] : ["“任务”"]
+            let sidebar = InterfaceNode(key: 2, role: "AXOutline", children: [
+                InterfaceNode(key: 3, role: "AXRow", selected: true, children: [
+                    InterfaceNode(key: 4, role: "AXButton", id: source, text: sidebarText, actionable: true)
+                ])
+            ])
+            let emptySpacer = InterfaceNode(key: 6, role: "AXRow", children: [InterfaceNode(key: 7, role: "AXCell")])
+            let scroll = InterfaceNode(key: 5, role: "AXScrollArea", children: [emptySpacer, newestRow])
+            let composer = InterfaceNode(key: 20, role: "AXTextArea", value: "")
+            let actionBtn = stopButton
+                ? InterfaceNode(key: 21, role: "AXButton", id: "stop_button", text: ["停止回答"], actionable: true)
+                : InterfaceNode(key: 21, role: "AXButton", id: "send_button", text: ["发送（Return 键）"], actionable: true)
+            return InterfaceNode(key: 1, role: "AXWindow", children: [sidebar, scroll, composer, actionBtn])
+        }
+
+        let assistantHit = InterfaceNode(key: 8, role: "AXRow", children: [
+            InterfaceNode(key: 9, role: "AXStaticText", value: "已达到单轮步骤上限，请回复「继续」让我接着处理。")
+        ])
+        let parsed = InterfaceModel.interpret(makeTree(newestRow: assistantHit), window: 1, complete: true, viewport: [1], policy: policy)
+        check(parsed.view.continuePrompt != nil && !parsed.view.isGenerating && parsed.sendButtonKey == 21 && parsed.continueAnchorKey == 8,
+              "detects assistant step-limit prompt after skipping empty spacer row")
+
+        let generating = InterfaceModel.interpret(makeTree(newestRow: assistantHit, stopButton: true), window: 1, complete: true, viewport: [1], policy: policy)
+        check(generating.view.isGenerating && generating.view.continuePrompt == nil,
+              "never emits continuePrompt while stop_button is present")
+
+        let inProgress = InterfaceModel.interpret(makeTree(newestRow: assistantHit, sidebarInProgress: true), window: 1, complete: true, viewport: [1], policy: policy)
+        check(inProgress.view.isGenerating && inProgress.view.continuePrompt == nil,
+              "never emits continuePrompt while sidebar reports 进行中")
+
+        let userOnly = InterfaceNode(key: 8, role: "AXRow", children: [
+            InterfaceNode(key: 9, role: "AXHeading", value: "如果遇到步骤上限就自动发继续")
+        ])
+        let userParsed = InterfaceModel.interpret(makeTree(newestRow: userOnly), window: 1, complete: true, viewport: [1], policy: policy)
+        check(userParsed.view.continuePrompt == nil, "user prompt mentioning step limit must not trigger auto-continue")
+
+        check(policy.autoContinue.matchesContinuePrompt(["由于单轮工具步数即将触顶，请回复", "@Orbis Workstation 继续", "，我将立即继续。"]),
+              "matches split-span MCP reply continue prompt")
+        check(!policy.autoContinue.matchesContinuePrompt([
+            "之前未生效的原因：没有步数上限监测与自动发送逻辑。",
+            "新增 \"单轮工具步数\"、\"步数即将触顶\" 及 请回复 [@MCP] 继续 正则匹配。"
+        ]), "quoted example literals and meta discussion must never self-trigger")
+    }
+
+    static func completionCheckFollowFlow() {
+        let scope = Scope(window: 1, conversation: target)
+        let prompt = ContinuePrompt(scope: scope, body: ["已达到单轮步骤上限，请回复「继续」"])
+        let intent = ContinueIntent(prompt: prompt, message: "继续")
+
+        func bgWindow(selected: String = source, targetInProgress: Bool = false,
+                      isGenerating: Bool = false, continuePrompt: ContinuePrompt? = nil) -> WindowView {
+            WindowView(id: 1, selection: selected, complete: true, composerEmpty: true, rows: [
+                RowView(id: source, attention: false, actionable: true, inProgress: false),
+                RowView(id: target, attention: false, actionable: true, inProgress: targetInProgress),
+            ], cards: [], viewport: [1], isGenerating: isGenerating, continuePrompt: continuePrompt)
+        }
+
+        var s = Simulation(delays: Delay(press: 0.4, navigation: 0.4, sendContinue: 0.5)) {
+            $0.autoContinue = true
+            $0.checkOnComplete = true
+            $0.continueMinRunSeconds = 300
+            $0.continueCooldown = 5
+        }
+
+        // Initial idle state does not trigger completion check.
+        check(s.step(0, bgWindow(targetInProgress: false)).action == nil, "idle at startup must not switch")
+
+        // Short background run (< 300s) must NOT trigger completion check.
+        _ = s.step(10, bgWindow(targetInProgress: true))
+        _ = s.step(100, bgWindow(targetInProgress: false))
+        check(s.step(101, bgWindow(targetInProgress: false)).action == nil, "short run under minRunSeconds is skipped")
+
+        // Long background task (>= 300s) finishes -> triggers one-shot switch.
+        _ = s.step(200, bgWindow(targetInProgress: true))
+        _ = s.step(505, bgWindow(targetInProgress: false))
+        let nav = s.step(505.5, bgWindow(targetInProgress: false)).action
+        check(nav == .navigate(Navigation(from: Scope(window: 1, conversation: source), to: target, returning: false, completionCheck: true)),
+              "switches to background task after long inProgress -> idle transition")
+
+        // Arrives, sees step-limit prompt, sends continue, verifies, then switches back.
+        _ = s.step(506.0, bgWindow(selected: target, continuePrompt: prompt))
+        check(s.step(506.6, bgWindow(selected: target, continuePrompt: prompt)).action == .sendContinue(intent),
+              "sends continue on finished background task")
+        _ = s.step(506.8, bgWindow(selected: target, targetInProgress: true, isGenerating: true))
+        _ = s.step(507.2, bgWindow(selected: target, targetInProgress: true, isGenerating: true))
+        _ = s.step(508.0, bgWindow(selected: target, targetInProgress: true, isGenerating: true))
+        check(s.step(508.5, bgWindow(selected: target, targetInProgress: true, isGenerating: true)).action
+              == .navigate(Navigation(from: Scope(window: 1, conversation: target), to: source, returning: true)),
+              "returns to origin after continuing")
+        _ = s.step(508.8, bgWindow(selected: source, targetInProgress: true))
+
+        // Task finishes normally after another >= 300s run -> switches once, sees nothing, switches back, never repeats.
+        _ = s.step(820.0, bgWindow(selected: source, targetInProgress: false))
+        check(s.step(820.5, bgWindow(selected: source, targetInProgress: false)).action
+              == .navigate(Navigation(from: Scope(window: 1, conversation: source), to: target, returning: false, completionCheck: true)),
+              "switches again when long task finishes a second time")
+        _ = s.step(821.0, bgWindow(selected: target, targetInProgress: false))
+        _ = s.step(823.1, bgWindow(selected: target, targetInProgress: false))
+        check(s.step(823.6, bgWindow(selected: target, targetInProgress: false)).action
+              == .navigate(Navigation(from: Scope(window: 1, conversation: target), to: source, returning: true)),
+              "quickly returns when no continue prompt is found")
+        _ = s.step(824.0, bgWindow(selected: source, targetInProgress: false))
+        _ = s.step(830.0, bgWindow(selected: source, targetInProgress: false))
+        check(s.step(831.0, bgWindow(selected: source, targetInProgress: false)).action == nil,
+              "does not re-check finished task again")
+    }
+
+    static func adaptiveMinRunThreshold() {
+        var stats = ContinueTimingStats(windowSize: 5, minSamples: 5, ratio: 0.5, floorSeconds: 300, ceilingSeconds: 900)
+        for _ in 0..<4 { stats.record(1800) }
+        check(stats.effectiveMinRunSeconds == 300, "under minSamples stays at floor")
+        stats.record(1800)
+        check(stats.effectiveMinRunSeconds == 900, "30m median yields 15m threshold")
+
+        var outlier = ContinueTimingStats(windowSize: 5, minSamples: 5, ratio: 0.5, floorSeconds: 300, ceilingSeconds: 900)
+        for d in [1200.0, 1200, 1200, 1200, 7200] { outlier.record(d) }
+        check(outlier.effectiveMinRunSeconds == 600, "median resists single 2h outlier")
+
+        var capped = ContinueTimingStats(windowSize: 5, minSamples: 5, ratio: 0.5, floorSeconds: 300, ceilingSeconds: 900)
+        for _ in 0..<5 { capped.record(3000) }
+        check(capped.effectiveMinRunSeconds == 900, "clamped to ceiling")
+
+        var floored = ContinueTimingStats(windowSize: 5, minSamples: 5, ratio: 0.5, floorSeconds: 300, ceilingSeconds: 900)
+        for _ in 0..<5 { floored.record(200) }
+        check(floored.effectiveMinRunSeconds == 300, "clamped to floor")
+        for _ in 0..<5 { floored.record(1400) }
+        check(floored.samples.count == 5 && floored.effectiveMinRunSeconds == 700, "sliding window drops old samples")
+
+        var options = MachineOptions()
+        options.autoContinue = true
+        options.checkOnComplete = true
+        options.continueMinRunSeconds = 300
+        options.continueMaxMinRunSeconds = 900
+        options.continueAdaptiveMinSamples = 5
+        options.continueAdaptiveWindow = 20
+        options.continueCooldown = 5
+        var machine = ApprovalMachine(options, initialTimingSamples: [1400, 1400, 1400, 1400, 1400])
+        check(machine.effectiveMinRunSeconds == 700, "machine initializes from persisted samples")
+
+        let scope = Scope(window: 1, conversation: target)
+        let prompt = ContinuePrompt(scope: scope, body: ["已达到单轮步骤上限，请回复「继续」"])
+        let d = Delay(press: 0.4, navigation: 0.4, sendContinue: 0.5)
+        func bg(selected: String = source, inProgress: Bool = false, generating: Bool = false, prompt: ContinuePrompt? = nil) -> Snapshot {
+            Snapshot(windows: [WindowView(id: 1, selection: selected, complete: true, composerEmpty: true, rows: [
+                RowView(id: source, attention: false, actionable: true, inProgress: false),
+                RowView(id: target, attention: false, actionable: true, inProgress: inProgress),
+            ], cards: [], viewport: [1], isGenerating: generating, continuePrompt: prompt)])
+        }
+
+        // 400s run (< 700s adaptive threshold) is skipped.
+        _ = machine.tick(bg(inProgress: true), now: 10, delay: d)
+        _ = machine.tick(bg(inProgress: false), now: 410, delay: d)
+        check(machine.tick(bg(inProgress: false), now: 411, delay: d).action == nil, "run below adaptive threshold is skipped")
+
+        // 800s run (>= 700s) triggers switch, sends continue, records 800s sample, and survives sessionEnded().
+        _ = machine.tick(bg(inProgress: true), now: 500, delay: d)
+        _ = machine.tick(bg(inProgress: false), now: 1300, delay: d)
+        check(machine.tick(bg(inProgress: false), now: 1300.5, delay: d).action != nil, "run above adaptive threshold switches")
+        _ = machine.tick(bg(selected: target, prompt: prompt), now: 1301, delay: d)
+        check(machine.tick(bg(selected: target, prompt: prompt), now: 1301.6, delay: d).action != nil, "dispatches continue")
+        _ = machine.tick(bg(selected: target, inProgress: true, generating: true), now: 1301.8, delay: d)
+        let confirmed = machine.tick(bg(selected: target, inProgress: true, generating: true), now: 1302.2, delay: d)
+        check(confirmed.recordedContinueRun == 800, "records actual run duration on confirmed continue")
+        check(machine.continueTimingSamples.count == 6 && machine.continueTimingSamples.last == 800, "appends recorded sample")
+        _ = machine.sessionEnded()
+        check(machine.continueTimingSamples.count == 6, "sessionEnded preserves timing samples")
     }
 }

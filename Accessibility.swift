@@ -390,7 +390,11 @@ final class AccessibilitySession {
 
     func perform(_ action: Action) -> AXDispatch {
         let scope: Scope
-        switch action { case .press(let a): scope = a.card.scope; case .navigate(let n): scope = n.from }
+        switch action {
+        case .press(let a): scope = a.card.scope
+        case .navigate(let n): scope = n.from
+        case .sendContinue(let intent): scope = intent.prompt.scope
+        }
         // complete 只表示"这棵树读得齐不齐"。它不该决定能不能按下：
         // Gemini 会稳定地对某些 AXGroup 报 AXChildren:-25200，若据此拒绝，
         // 确认卡永远不会被按。真正的证据是下面这份重新读取的卡片正文。
@@ -398,6 +402,9 @@ final class AccessibilitySession {
         guard !application.isTerminated else { return staleReason("应用已退出") }
         guard let window = captures[scope.window] else { return staleReason("没有窗口捕获") }
         guard window.selectionIs(scope) else { return staleReason("当前会话不是目标") }
+        if case .sendContinue(let intent) = action {
+            return performContinue(intent, in: window, scope: scope)
+        }
         let key: Int
         switch action {
         case .press(let approval):
@@ -414,6 +421,8 @@ final class AccessibilitySession {
         case .navigate(let navigation):
             guard let found = window.interpreted.rowKeys[navigation.to] else { return staleReason("侧边栏没有目标会话") }
             key = found
+        case .sendContinue:
+            return .stale
         }
         let button = window.elements[key]
         let info = AXNodeRead(button)
@@ -422,7 +431,12 @@ final class AccessibilitySession {
         case .press(let approval):
             guard policy.approvalLabel(id: info.identifier, text: info.text) == approval.label else { return staleReason("按钮文案与计划不符") }
         case .navigate(let n):
-            guard info.identifier == n.to, n.returning || policy.needsAttention(info.text) else { return staleReason("目标行不再需要注意") }
+            guard info.identifier == n.to,
+                  n.returning || (n.completionCheck && !policy.isInProgress(info.text)) || policy.needsAttention(info.text) else {
+                return staleReason(n.completionCheck ? "目标行已重新进入进行中" : "目标行不再需要注意")
+            }
+        case .sendContinue:
+            return .stale
         }
         guard window.selectionIs(scope), !application.isTerminated, AXIsProcessTrusted() else { return staleReason("派生瞬间会话已变") }
         let status = AXUIElementPerformAction(button, kAXPressAction as CFString)
@@ -433,6 +447,87 @@ final class AccessibilitySession {
             // .cannotComplete and .failure may still have delivered the action.
             return .attempted(status)
         }
+    }
+
+    private func performContinue(_ intent: ContinueIntent, in window: CapturedWindow, scope: Scope) -> AXDispatch {
+        guard let composerKey = window.interpreted.composerKey else { return staleReason("未找到输入框") }
+        guard window.interpreted.stopButtonKey == nil else { return staleReason("会话正在生成中") }
+        guard window.composerIsEmpty() else { return staleReason("输入框非空或正在输入") }
+        guard let anchorKey = window.interpreted.continueAnchorKey else { return staleReason("未找到步数上限提示锚点") }
+        var latest = TreeReader(maxDepth: 16, deadline: uptime() + 0.35)
+        guard let latestRow = latest.read(window.elements[anchorKey]) else { return staleReason("重读提示消息失败") }
+        let message = InterfaceModel.messageBody(latestRow)
+        guard !message.assistant.isEmpty, policy.autoContinue.matchesContinuePrompt(message.assistant) else {
+            return staleReason("提示消息已变化")
+        }
+        guard window.selectionIs(scope), !application.isTerminated, AXIsProcessTrusted() else {
+            return staleReason("写入输入框前会话已变")
+        }
+        let composer = window.elements[composerKey]
+        let setStatus = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, intent.message as CFTypeRef)
+        guard setStatus == .success else {
+            if dispatchTrace { print("  [continue] 写入输入框失败：\(setStatus.rawValue)") }
+            return .rejected(setStatus)
+        }
+        // 等待 SwiftUI 同步绑定并启用发送按钮。
+        Thread.sleep(forTimeInterval: 0.15)
+        guard window.selectionIs(scope), !application.isTerminated, AXIsProcessTrusted() else {
+            _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, "" as CFTypeRef)
+            return staleReason("发送前会话已变")
+        }
+        guard let sendButton = findEnabledSendButton(in: window, composer: composer) else {
+            _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, "" as CFTypeRef)
+            if dispatchTrace { print("  [continue] 写入后未找到可用的发送按钮，已清空输入框") }
+            return .rejected(.cannotComplete)
+        }
+        let status = AXUIElementPerformAction(sendButton, kAXPressAction as CFString)
+        switch status {
+        case .actionUnsupported, .notImplemented, .illegalArgument, .invalidUIElement, .apiDisabled:
+            _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, "" as CFTypeRef)
+            return .rejected(status)
+        default:
+            return .attempted(status)
+        }
+    }
+
+    private func findEnabledSendButton(in window: CapturedWindow, composer: AXUIElement) -> AXUIElement? {
+        if let sendKey = window.interpreted.sendButtonKey {
+            let candidate = window.elements[sendKey]
+            let info = AXNodeRead(candidate)
+            if info.reliable, info.role == "AXButton", info.enabled,
+               policy.autoContinue.isSendButton(id: info.identifier, text: info.text) {
+                return candidate
+            }
+        }
+        // 发送按钮在输入框为空时可能未挂载，写入文本后从输入框祖先组向上查找。
+        var container: AXUIElement? = composer
+        let deadline = uptime() + 0.35
+        for _ in 0..<4 {
+            guard uptime() < deadline, let current = container,
+                  let parent = axElement(readAX(current, kAXParentAttribute).1) else { break }
+            if let found = searchSendButton(in: parent, depth: 0, maxDepth: 6, deadline: deadline) {
+                return found
+            }
+            container = parent
+        }
+        return nil
+    }
+
+    private func searchSendButton(in element: AXUIElement, depth: Int, maxDepth: Int, deadline: Double) -> AXUIElement? {
+        guard depth <= maxDepth, uptime() < deadline else { return nil }
+        let info = AXNodeRead(element)
+        if ["AXOutline", "AXScrollArea", "AXSheet", "AXDialog"].contains(info.role) { return nil }
+        if info.role == "AXButton", info.enabled,
+           !policy.autoContinue.isStopButton(id: info.identifier, text: info.text),
+           policy.autoContinue.isSendButton(id: info.identifier, text: info.text) {
+            return element
+        }
+        for child in info.children {
+            if let found = searchSendButton(in: child, depth: depth + 1, maxDepth: maxDepth, deadline: deadline) {
+                return found
+            }
+        }
+        return nil
     }
 
     func dump(filter: String?, all: Bool) {

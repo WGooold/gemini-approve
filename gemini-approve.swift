@@ -6,6 +6,29 @@ import CoreServices
 private enum Mode: String { case observe, watch, dump }
 private enum Windowless: String, Decodable { case off, hide }
 
+private struct AutoContinueConfig: Decodable {
+    var enabled: Bool?
+    var checkOnComplete: Bool?
+    var minRunSeconds: Double?
+    var adaptiveMinRun: Bool?
+    var maxMinRunSeconds: Double?
+    var adaptiveRatio: Double?
+    var adaptiveMinSamples: Int?
+    var adaptiveWindow: Int?
+    var message: String?
+    var matchPhrases: [String]?
+    var sendButtonLabels: [String]?
+    var stopButtonLabels: [String]?
+    var cooldown: Double?
+    var maxConsecutive: Int?
+    var delay: [Double]?
+}
+
+private struct PersistedContinueStats: Codable {
+    var samples: [Double]
+    var updatedAt: String
+}
+
 private struct Config: Decodable {
     var intervalMs: Int?
     var maxDepth: Int?
@@ -21,6 +44,7 @@ private struct Config: Decodable {
     var followCooldown: Double?
     var followIdleBackoff: Double?
     var windowlessRecovery: Windowless?
+    var autoContinue: AutoContinueConfig?
 }
 
 private struct UsageError: LocalizedError {
@@ -38,9 +62,12 @@ private struct Options {
     var depth = 40
     var pressDelay = [0.4, 1.2]
     var followDelay = [0.4, 1.2]
+    var continueDelay = [1.0, 2.0]
     var filter: String?
     var all = false
     var verbose = false
+    var statsURL: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".local/share/gemini-approve/continue-stats.json")
 
     mutating func load(_ config: Config) {
         intervalMs = config.intervalMs ?? intervalMs
@@ -58,6 +85,28 @@ private struct Options {
         machine.followCooldown = config.followCooldown ?? machine.followCooldown
         machine.followIdleBackoff = config.followIdleBackoff ?? machine.followIdleBackoff
         windowless = config.windowlessRecovery ?? windowless
+        if let ac = config.autoContinue {
+            let enabled = ac.enabled ?? policy.autoContinue.enabled
+            policy.autoContinue.enabled = enabled
+            machine.autoContinue = enabled
+            if let checkOnComplete = ac.checkOnComplete { machine.checkOnComplete = checkOnComplete }
+            if let minRunSeconds = ac.minRunSeconds { machine.continueMinRunSeconds = minRunSeconds }
+            if let adaptiveMinRun = ac.adaptiveMinRun { machine.continueAdaptiveMinRun = adaptiveMinRun }
+            if let maxMinRunSeconds = ac.maxMinRunSeconds { machine.continueMaxMinRunSeconds = maxMinRunSeconds }
+            if let adaptiveRatio = ac.adaptiveRatio { machine.continueAdaptiveRatio = adaptiveRatio }
+            if let adaptiveMinSamples = ac.adaptiveMinSamples { machine.continueAdaptiveMinSamples = adaptiveMinSamples }
+            if let adaptiveWindow = ac.adaptiveWindow { machine.continueAdaptiveWindow = adaptiveWindow }
+            if let message = ac.message {
+                policy.autoContinue.message = message
+                machine.continueMessage = message
+            }
+            if let phrases = ac.matchPhrases { policy.autoContinue.matchPhrases = phrases }
+            if let sendLabels = ac.sendButtonLabels { policy.autoContinue.sendButtonLabels = sendLabels }
+            if let stopLabels = ac.stopButtonLabels { policy.autoContinue.stopButtonLabels = stopLabels }
+            if let cooldown = ac.cooldown { machine.continueCooldown = cooldown }
+            if let maxConsecutive = ac.maxConsecutive { machine.continueMaxConsecutive = maxConsecutive }
+            if let delay = ac.delay { continueDelay = delay }
+        }
     }
 
     mutating func parse(_ args: [String]) throws {
@@ -76,6 +125,16 @@ private struct Options {
                 case "--once": machine.once = true
                 case "--no-follow": machine.follow = false
                 case "--no-switch-back": machine.switchBack = false
+                case "--auto-continue":
+                    machine.autoContinue = true
+                    policy.autoContinue.enabled = true
+                case "--no-auto-continue":
+                    machine.autoContinue = false
+                    policy.autoContinue.enabled = false
+                case "--continue-message":
+                    let msg = try value(arg)
+                    machine.continueMessage = msg
+                    policy.autoContinue.message = msg
                 case "--all": all = true
                 case "--verbose": verbose = true
                 case "--filter": filter = try value(arg)
@@ -98,13 +157,30 @@ private struct Options {
         guard (100...60_000).contains(intervalMs), (1...80).contains(depth) else {
             throw UsageError("intervalMs 必须在 100…60000，maxDepth 必须在 1…80")
         }
-        for (name, range) in [("pressDelay", pressDelay), ("followDelay", followDelay)] {
+        for (name, range) in [("pressDelay", pressDelay), ("followDelay", followDelay), ("autoContinue.delay", continueDelay)] {
             guard range.count == 2, (0...30).contains(range[0]), (range[0]...30).contains(range[1]) else {
                 throw UsageError("\(name) 必须是两个递增的 0…30 秒数值")
             }
         }
-        for n in [machine.followCooldown, machine.followIdleBackoff] where !(0...86_400).contains(n) {
-            throw UsageError("切换冷却和退避必须在 0…86400 秒")
+        for n in [machine.followCooldown, machine.followIdleBackoff, machine.continueCooldown, machine.continueMinRunSeconds, machine.continueMaxMinRunSeconds] where !(0...86_400).contains(n) {
+            throw UsageError("冷却和退避必须在 0…86400 秒")
+        }
+        guard machine.continueMaxMinRunSeconds >= machine.continueMinRunSeconds else {
+            throw UsageError("autoContinue.maxMinRunSeconds 不能小于 minRunSeconds")
+        }
+        guard (0.1...1.0).contains(machine.continueAdaptiveRatio) else {
+            throw UsageError("autoContinue.adaptiveRatio 必须在 0.1…1.0")
+        }
+        guard (1...100).contains(machine.continueAdaptiveMinSamples), (1...200).contains(machine.continueAdaptiveWindow) else {
+            throw UsageError("autoContinue 自适应样本数/窗口大小超出有效范围")
+        }
+        guard (1...100).contains(machine.continueMaxConsecutive) else {
+            throw UsageError("autoContinue.maxConsecutive 必须在 1…100")
+        }
+        machine.continueMessage = machine.continueMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        policy.autoContinue.message = machine.continueMessage
+        if machine.autoContinue, machine.continueMessage.isEmpty {
+            throw UsageError("autoContinue.message 不能为空")
         }
         func labels(_ values: [String]) -> [String] {
             values.map(LabelPolicy.label).filter { !$0.isEmpty }
@@ -114,11 +190,21 @@ private struct Options {
         policy.deny = labels(policy.deny)
         policy.reject = labels(policy.reject)
         policy.attention = labels(policy.attention)
+        policy.autoContinue.matchPhrases = policy.autoContinue.matchPhrases
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        policy.autoContinue.sendButtonLabels = policy.autoContinue.sendButtonLabels
+            .map(AutoContinuePolicy.buttonLabel)
+            .filter { !$0.isEmpty }
+        policy.autoContinue.stopButtonLabels = policy.autoContinue.stopButtonLabels
+            .map(AutoContinuePolicy.buttonLabel)
+            .filter { !$0.isEmpty }
     }
 
     var interval: Double { Double(intervalMs) / 1000 }
     var delay: Delay { Delay(press: Double.random(in: pressDelay[0]...pressDelay[1]),
-                              navigation: Double.random(in: followDelay[0]...followDelay[1])) }
+                              navigation: Double.random(in: followDelay[0]...followDelay[1]),
+                              sendContinue: Double.random(in: continueDelay[0]...continueDelay[1])) }
 }
 
 private final class Runner {
@@ -136,7 +222,33 @@ private final class Runner {
         return f
     }()
 
-    init(_ options: Options) { self.options = options; machine = ApprovalMachine(options.machine) }
+    init(_ options: Options) {
+        self.options = options
+        let loaded = Self.loadContinueStats(from: options.statsURL)
+        machine = ApprovalMachine(options.machine, initialTimingSamples: loaded)
+    }
+
+    private static func loadContinueStats(from url: URL) -> [Double] {
+        guard let data = try? Data(contentsOf: url), let stats = try? JSONDecoder().decode(PersistedContinueStats.self, from: data) else { return [] }
+        return stats.samples.filter { $0.isFinite && $0 > 0 }
+    }
+
+    private func saveContinueStats() {
+        let payload = PersistedContinueStats(
+            samples: machine.continueTimingSamples,
+            updatedAt: ISO8601DateFormatter().string(from: Date())
+        )
+        do {
+            let dir = options.statsURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(payload)
+            try data.write(to: options.statsURL, options: .atomic)
+        } catch {
+            log("保存自动继续统计失败：\(error.localizedDescription)")
+        }
+    }
 
     func run() {
         // 看门狗：计时器因为任何原因丢了（Timer 未生效、被 invalidate、状态机提前 return），
@@ -215,8 +327,9 @@ private final class Runner {
                 new.onChange = { [weak self, weak new] in new?.invalidateObservation(); self?.arm(after: 0.06) }
                 new.observe()
             }
-            status("\(options.mode.rawValue) 启动 pid=\(app.processIdentifier) AXObserver=\(new.observing) dry-run=\(options.machine.dryRun)")
-            if options.verbose { dispatchTrace = true; log("时序配置：intervalMs=\(options.intervalMs) pressDelay=\(options.pressDelay) followDelay=\(options.followDelay)") }
+            let sampleInfo = machine.continueTimingSamples.isEmpty ? "" : "(\(machine.continueTimingSamples.count)样本)"
+            status("\(options.mode.rawValue) 启动 pid=\(app.processIdentifier) AXObserver=\(new.observing) dry-run=\(options.machine.dryRun) auto-continue=\(options.machine.autoContinue) min-run=\(Int(machine.effectiveMinRunSeconds))s\(sampleInfo)")
+            if options.verbose { dispatchTrace = true; log("时序配置：intervalMs=\(options.intervalMs) pressDelay=\(options.pressDelay) followDelay=\(options.followDelay) continueDelay=\(options.continueDelay)") }
         }
         guard let session else { return }
         let scanStartedAt = uptime()
@@ -229,6 +342,7 @@ private final class Runner {
             let summary = snapshot.windows.map { windows in
                 "窗口=\(windows.count) 完整=\(windows.filter(\.complete).count) 选中会话=\(windows.compactMap(\.scope).count)"
                     + " 空闲输入框=\(windows.filter(\.composerEmpty).count) 确认卡=\(windows.reduce(0) { $0 + $1.cards.count })"
+                    + " 自动继续候选=\(windows.filter { $0.continuePrompt != nil }.count)"
             } ?? "窗口列表不可读"
             let summaryWithIssues = session.readIssues.isEmpty ? summary : "\(summary) 诊断=\(session.readIssues.sorted().joined(separator: ","))"
             // 变化时立刻打；长时间不变也每 30 秒打一次，便于判断"是真的没事做"还是"卡住了"。
@@ -240,6 +354,10 @@ private final class Runner {
         }
         var step = machine.tick(snapshot, now: now, delay: options.delay)
         if let message = step.message { log(message) }
+        if let recorded = step.recordedContinueRun {
+            saveContinueStats()
+            log("已记录单轮上限耗时 \(Int(recorded))s（样本=\(machine.continueTimingSamples.count)，当前切屏阈值=\(Int(machine.effectiveMinRunSeconds))s）")
+        }
         if options.verbose {
             for timing in step.timings {
                 let elapsed = Int((now - timing.startedAt) * 1_000)
@@ -349,9 +467,10 @@ private enum Main {
       observe     默认；监听 AX 事件并轮询兜底
       watch       纯轮询，使用同一个状态机
       dump        只读打印 Gemini 的辅助功能树（--all / --filter 文字）
-      --dry-run   只报告当前会话的候选，不按按钮、不切换会话
-      --once      确认一次卡片消失后退出；dry-run 为发现一次候选
+      --dry-run   只报告当前会话的候选，不按按钮、不切换会话、不自动发送
+      --once      确认一次卡片消失或自动继续后退出；dry-run 为发现一次候选
       --no-follow / --no-switch-back
+      --auto-continue / --no-auto-continue / --continue-message 文案
       --labels a,b / --deny a,b
       --interval-ms n / --depth n / --follow-cooldown n / --verbose
     """
@@ -368,6 +487,7 @@ if let raw = ProcessInfo.processInfo.environment["GEMINI_APPROVE_SLOW"], let val
                          FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/gemini-approve/config.json")]
             if let url = paths.compactMap({ $0 }).first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
                 options.load(try JSONDecoder().decode(Config.self, from: Data(contentsOf: url)))
+                options.statsURL = url.deletingLastPathComponent().appendingPathComponent("continue-stats.json")
                 if options.mode != .dump && !args.contains("dump") { print("config=\(url.path)") }
             }
             try options.parse(args)

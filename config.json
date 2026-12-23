@@ -39,9 +39,12 @@
     "允许",
     "Allow"
   ],
-  "follow": true,
-  "switchBack": true,
-  "followCooldown": 120,
+  "rejectLabels": [
+    "拒绝",
+    "不允许",
+    "Deny",
+    "Don't allow"
+  ],
   "attentionMarkers": [
     "需要注意",
     "Needs attention"
@@ -54,12 +57,74 @@
     0.4,
     1.2
   ],
-  "windowlessRecovery": "hide",
+  "follow": true,
+  "switchBack": false,
+  "followCooldown": 120,
   "followIdleBackoff": 600,
-  "rejectLabels": [
-    "拒绝",
-    "不允许",
-    "Deny",
-    "Don't allow"
-  ]
+  "windowlessRecovery": "hide",
+  "autoContinue": {
+    "enabled": true,
+    "message": "继续",
+    "matchPhrases": [
+      "步骤上限",
+      "步数上限",
+      "步骤限制",
+      "步数限制",
+      "单轮步骤",
+      "单步上限",
+      "操作次数上限",
+      "步骤过多",
+      "步数过多",
+      "回复“继续”",
+      "回复「继续」",
+      "回复 \"继续\"",
+      "回复'继续'",
+      "回复继续",
+      "发送“继续”",
+      "发送「继续」",
+      "发送继续",
+      "输入“继续”",
+      "输入「继续」",
+      "输入继续",
+      "step limit",
+      "maximum number of steps",
+      "max steps",
+      "too many steps",
+      "turn limit",
+      "iteration limit",
+      "reply \"continue\"",
+      "reply 'continue'",
+      "say \"continue\"",
+      "say 'continue'",
+      "type \"continue\"",
+      "type 'continue'",
+      "send \"continue\"",
+      "send 'continue'"
+    ],
+    "sendButtonLabels": [
+      "发送",
+      "提交",
+      "Send",
+      "Submit"
+    ],
+    "stopButtonLabels": [
+      "停止回答",
+      "停止生成",
+      "Stop response",
+      "Stop generating"
+    ],
+    "cooldown": 20,
+    "maxConsecutive": 10,
+    "delay": [
+      1.0,
+      2.0
+    ],
+    "checkOnComplete": true,
+    "minRunSeconds": 900,
+    "adaptiveMinRun": true,
+    "maxMinRunSeconds": 1800,
+    "adaptiveRatio": 0.5,
+    "adaptiveMinSamples": 5,
+    "adaptiveWindow": 20
+  }
 }

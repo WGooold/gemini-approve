@@ -1,11 +1,110 @@
 import Foundation
 
+struct AutoContinuePolicy {
+    var enabled = false
+    var message = "继续"
+    var matchPhrases = [
+        "步骤上限", "步数上限", "步骤限制", "步数限制",
+        "单轮步骤", "单轮步数", "单轮工具步数", "单轮工具调用步数",
+        "工具调用步数上限", "调用步数上限", "单步上限",
+        "操作次数上限", "调用次数上限", "轮次上限",
+        "步骤过多", "步数过多",
+        "步数即将触顶", "步骤即将触顶", "步数触顶", "步骤触顶",
+        "步数已达", "步骤已达", "达到最大步数", "达到最大步骤",
+        "回复“继续”", "回复「继续」", "回复 \"继续\"", "回复'继续'", "回复继续",
+        "回一句“继续”", "回一句「继续」", "回一句 \"继续\"", "回一句'继续'", "回一句继续",
+        "发送“继续”", "发送「继续」", "发送 \"继续\"", "发送'继续'", "发送继续",
+        "输入“继续”", "输入「继续」", "输入 \"继续\"", "输入'继续'", "输入继续",
+        "step limit", "maximum number of steps", "max steps", "too many steps",
+        "turn limit", "iteration limit",
+        "reply \"continue\"", "reply 'continue'",
+        "say \"continue\"", "say 'continue'",
+        "type \"continue\"", "type 'continue'",
+        "send \"continue\"", "send 'continue'"
+    ]
+    var sendButtonLabels = ["发送", "发送消息", "提交", "Send", "Send message", "Submit"]
+    var stopButtonLabels = ["停止回答", "停止生成", "Stop response", "Stop generating"]
+
+    private static let explicitReplyContinueRegex = try! NSRegularExpression(
+        pattern: #"(?:请|直接|只需)(?:再)?(?:回复|回一句|发送|输入)(?:一句)?[\s"'“”「」『』`*]*(@[A-Za-z0-9_\-\.\u4e00-\u9fff ]{1,48}?[\s"'“”「」『』`*]+)?继续(?:即可|就行|以继续|["'”」』`*\s，,。！!：:]|$)"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let explicitReplyContinueEnRegex = try! NSRegularExpression(
+        pattern: #"\b(?:please\s+)(?:reply|say|type|send)(?:\s+with)?[\s"'`*]+(@[A-Za-z0-9_\-\. ]{1,48}?[\s"'`*]+)?continue\b"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let nonReplyQuotedLiteralRegex = try! NSRegularExpression(
+        pattern: #"(?<!(?:回复|回一句|发送|输入|reply|say|type|send)[\s一句]{0,4})(?:"[^"\r\n]{1,36}"|“[^”\r\n]{1,36}”)"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let metaFeatureMentionRegex = try! NSRegularExpression(
+        pattern: #"(?:步数|步骤|单轮)(?:上限|限制|触顶)(?:监测|检测|自动|功能|逻辑|规则|配置|词表|匹配|移植|代码|问题)"#,
+        options: []
+    )
+
+    private static func replaceRegex(_ regex: NSRegularExpression, in text: String, with replacement: String) -> String {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: replacement)
+    }
+
+    private static func matchesRegex(_ regex: NSRegularExpression, in text: String) -> Bool {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
+    }
+
+    func matchesContinuePrompt(_ lines: [String]) -> Bool {
+        guard enabled, !lines.isEmpty else { return false }
+        let rawJoined = lines.joined(separator: "\n")
+            .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: "‘", with: "'")
+            .replacingOccurrences(of: "\u{00a0}", with: " ")
+        var sanitized = Self.replaceRegex(Self.nonReplyQuotedLiteralRegex, in: rawJoined, with: " ")
+        sanitized = Self.replaceRegex(Self.metaFeatureMentionRegex, in: sanitized, with: " ")
+        let spaceJoined = sanitized.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !spaceJoined.isEmpty else { return false }
+
+        if matchPhrases.contains(where: { phrase in
+            !phrase.isEmpty && (sanitized.localizedCaseInsensitiveContains(phrase) || spaceJoined.localizedCaseInsensitiveContains(phrase))
+        }) {
+            return true
+        }
+        return Self.matchesRegex(Self.explicitReplyContinueRegex, in: spaceJoined)
+            || Self.matchesRegex(Self.explicitReplyContinueEnRegex, in: spaceJoined)
+    }
+
+    static func buttonLabel(_ value: String) -> String {
+        var cleaned = LabelPolicy.label(value)
+        for open in ["（", "("] {
+            if let range = cleaned.range(of: open) {
+                cleaned = String(cleaned[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return cleaned
+    }
+
+    func isSendButton(id: String, text: [String]) -> Bool {
+        if ["send_button", "submit_button", "chat_input_send_button"].contains(id) { return true }
+        return text.map(Self.buttonLabel).contains { sendButtonLabels.contains($0) }
+    }
+
+    func isStopButton(id: String, text: [String]) -> Bool {
+        if id == "stop_button" { return true }
+        return text.map(Self.buttonLabel).contains { stopButtonLabels.contains($0) }
+    }
+}
+
 struct LabelPolicy {
     var allow = ["允许", "允许一次", "在此对话中允许", "允许在此对话中使用", "始终允许", "Allow", "Allow once", "Allow for this chat", "Always allow"]
     var deny = ["拒绝", "不允许", "取消", "删除", "移除", "卸载", "重置", "Deny", "Don't allow", "Cancel", "Delete", "Remove", "Reset", "Uninstall"]
     var prefer = ["在此对话中允许", "允许在此对话中使用", "Allow for this chat", "始终允许", "Always allow", "允许一次", "Allow once", "允许", "Allow"]
     var reject = ["拒绝", "不允许", "Deny", "Don't allow"]
     var attention = ["需要注意", "Needs attention"]
+    var inProgress = ["进行中", "In progress"]
+    var autoContinue = AutoContinuePolicy()
 
     static func label(_ value: String) -> String {
         var value = value
@@ -25,9 +124,9 @@ struct LabelPolicy {
         return label
     }
 
-    func needsAttention(_ text: [String]) -> Bool {
+    func hasSidebarMarker(_ text: [String], markers: [String]) -> Bool {
         text.contains { s in
-            attention.contains { marker in
+            markers.contains { marker in
                 // The state is appended to the AX description. A title containing
                 // the same phrase must not count as a badge.
                 let pairs: [(Character, Character)] = [("“", "”"), ("\"", "\""), ("「", "」")]
@@ -37,6 +136,14 @@ struct LabelPolicy {
                 return fields.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == marker }
             }
         }
+    }
+
+    func needsAttention(_ text: [String]) -> Bool {
+        hasSidebarMarker(text, markers: attention)
+    }
+
+    func isInProgress(_ text: [String]) -> Bool {
+        hasSidebarMarker(text, markers: inProgress)
     }
 }
 
@@ -66,6 +173,9 @@ struct InterpretedWindow {
     let selectionRowKey: Int?
     let selectionOutlineKey: Int?
     let composerKey: Int?
+    let sendButtonKey: Int?
+    let stopButtonKey: Int?
+    let continueAnchorKey: Int?
     let rowKeys: [String: Int]
     let approvalKeys: [CardID: ApprovalBinding]
     let anchors: [Int]
@@ -92,23 +202,39 @@ enum InterfaceModel {
     static func interpret(_ root: InterfaceNode, window: Int, complete: Bool,
                           viewport: [Double]?, policy: LabelPolicy) -> InterpretedWindow {
         var nodes: [Int: InterfaceNode] = [:]
-        var rows: [(RowView, key: Int, proof: Int?, rowKey: Int?, outlineKey: Int?)] = []
+        var rows: [(RowView, key: Int, proof: Int?, rowKey: Int?, outlineKey: Int?, inProgress: Bool)] = []
         var controls: [Control] = []
         var composers: [InterfaceNode] = []
+        var sendButtons: [InterfaceNode] = []
+        var stopButtons: [InterfaceNode] = []
+        var transcriptRows: [InterfaceNode] = []
         func inspect(_ node: InterfaceNode, ancestry: [InterfaceNode]) {
             nodes[node.key] = node
             let row = ancestry.last { $0.role == "AXRow" }
+            let inModalOrSidebar = ancestry.contains(where: { ["AXOutline", "AXSheet", "AXDialog"].contains($0.role) })
             if node.role == "AXButton", node.id.hasPrefix(sidebarPrefix), node.id.count > sidebarPrefix.count {
                 let proof = node.selected ? node.key : (row?.selected == true ? row?.key : nil)
                 let outline = ancestry.last { $0.role == "AXOutline" }
-                rows.append((RowView(id: node.id, attention: policy.needsAttention(node.text), actionable: node.actionable),
-                             node.key, proof, row?.key, outline?.key))
+                rows.append((RowView(id: node.id, attention: policy.needsAttention(node.text), actionable: node.actionable,
+                                     inProgress: policy.isInProgress(node.text)),
+                             node.key, proof, row?.key, outline?.key, policy.isInProgress(node.text)))
                 return
             }
-            if node.role == "AXTextArea", row == nil { composers.append(node) }
+            if node.role == "AXRow", row == nil, !inModalOrSidebar,
+               ancestry.contains(where: { $0.role == "AXScrollArea" }) {
+                transcriptRows.append(node)
+            }
+            if node.role == "AXTextArea", row == nil, !inModalOrSidebar { composers.append(node) }
+            if node.role == "AXButton", row == nil, !inModalOrSidebar {
+                if policy.autoContinue.isStopButton(id: node.id, text: node.text) {
+                    stopButtons.append(node)
+                } else if policy.autoContinue.isSendButton(id: node.id, text: node.text) {
+                    sendButtons.append(node)
+                }
+            }
             if node.role == "AXButton", node.id.hasPrefix("tab_stop_"), row != nil,
                ancestry.contains(where: { $0.role == "AXScrollArea" }),
-               !ancestry.contains(where: { ["AXOutline", "AXSheet", "AXDialog"].contains($0.role) }) {
+               !inModalOrSidebar {
                 let label = LabelPolicy.label(String(node.id.dropFirst("tab_stop_".count)))
                 let isReject = policy.reject.contains(label)
                 if isReject || policy.allow.contains(label) {
@@ -132,10 +258,15 @@ enum InterfaceModel {
         let uniqueRows = rows.filter { counts[$0.0.id]?.count == 1 }
         let composer = composers.count == 1 ? composers[0] : nil
         let composerEmpty = composer?.focused == false && composer?.value == ""
+        let sendButton = sendButtons.count == 1 ? sendButtons[0] : nil
+        let stopButton = stopButtons.first
+        let isGenerating = stopButton != nil || (current?.inProgress == true)
         var result: [CardView] = []
         var bindings: [CardID: ApprovalBinding] = [:]
         var anchors: [Int] = []
         var uncertainControls = false
+        var continuePrompt: ContinuePrompt? = nil
+        var continueAnchorKey: Int? = nil
         if let current {
             let scope = Scope(window: window, conversation: current.0.id)
             let grouped = Dictionary(grouping: controls.flatMap { c in c.ancestors.map { ($0, c) } }, by: { $0.0 })
@@ -199,15 +330,58 @@ enum InterfaceModel {
                 if let key = control.ancestors.first { record(control, container: key, cluster: [control], paired: false) }
                 else { uncertainControls = true }
             }
+
+            // 检查会话正文最新一条非空消息是否提示单轮步数上限/需要回复继续。
+            if policy.autoContinue.enabled, !isGenerating, composer != nil {
+                for row in transcriptRows {
+                    let message = messageBody(row)
+                    guard !message.all.isEmpty else { continue }
+                    if !message.assistant.isEmpty, policy.autoContinue.matchesContinuePrompt(message.assistant) {
+                        continuePrompt = ContinuePrompt(scope: scope, body: message.assistant)
+                        continueAnchorKey = row.key
+                    }
+                    break
+                }
+            }
         }
         return InterpretedWindow(view: WindowView(id: window, selection: current?.0.id, complete: complete && !uncertainControls,
                                                   composerEmpty: composerEmpty, rows: uniqueRows.map { $0.0 },
-                                                  cards: result, viewport: viewport),
+                                                  cards: result, viewport: viewport,
+                                                  isGenerating: isGenerating, continuePrompt: continuePrompt),
                                  selectionKey: current?.key, selectionProofKey: current?.proof,
                                  selectionRowKey: current?.rowKey, selectionOutlineKey: current?.outlineKey,
                                  composerKey: composer?.key,
+                                 sendButtonKey: sendButton?.key,
+                                 stopButtonKey: stopButton?.key,
+                                 continueAnchorKey: continueAnchorKey,
                                  rowKeys: Dictionary(uniqueKeysWithValues: uniqueRows.map { ($0.0.id, $0.key) }),
                                  approvalKeys: bindings, anchors: anchors)
+    }
+
+    static func messageBody(_ root: InterfaceNode) -> (assistant: [String], all: [String]) {
+        var assistant: [String] = []
+        var all: [String] = []
+        var size = 0
+        func gather(_ node: InterfaceNode, depth: Int) {
+            guard size <= 32768, depth <= 18,
+                  !node.id.hasPrefix("tab_stop_"),
+                  !node.id.hasPrefix(sidebarPrefix),
+                  node.role != "AXOutline" else { return }
+            if ["AXStaticText", "AXHeading", "AXTextArea"].contains(node.role) {
+                var fields = Set<String>()
+                for raw in node.text + [node.value].compactMap({ $0 }) {
+                    let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty, fields.insert(text).inserted {
+                        all.append(text)
+                        if node.role != "AXHeading" { assistant.append(text) }
+                        size += text.utf8.count
+                    }
+                }
+            }
+            for child in node.children { gather(child, depth: depth + 1) }
+        }
+        gather(root, depth: 0)
+        return (assistant, all)
     }
 
     static func cardBody(_ root: InterfaceNode) -> [String] {
