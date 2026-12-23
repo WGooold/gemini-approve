@@ -14,6 +14,31 @@ namespace GeminiApprove
 {
     public enum RunMode { Observe, Watch, Dump }
 
+    public sealed class AutoContinueConfigData
+    {
+        public bool? enabled { get; set; }
+        public bool? checkOnComplete { get; set; }
+        public double? minRunSeconds { get; set; }
+        public bool? adaptiveMinRun { get; set; }
+        public double? maxMinRunSeconds { get; set; }
+        public double? adaptiveRatio { get; set; }
+        public int? adaptiveMinSamples { get; set; }
+        public int? adaptiveWindow { get; set; }
+        public string message { get; set; }
+        public List<string> matchPhrases { get; set; }
+        public List<string> sendButtonLabels { get; set; }
+        public List<string> stopButtonLabels { get; set; }
+        public double? cooldown { get; set; }
+        public int? maxConsecutive { get; set; }
+        public List<double> delay { get; set; }
+    }
+
+    public sealed class PersistedContinueStats
+    {
+        public List<double> samples { get; set; }
+        public string updatedAt { get; set; }
+    }
+
     public sealed class ConfigData
     {
         public int? intervalMs { get; set; }
@@ -30,6 +55,7 @@ namespace GeminiApprove
         public double? followCooldown { get; set; }
         public double? followIdleBackoff { get; set; }
         public string windowlessRecovery { get; set; }
+        public AutoContinueConfigData autoContinue { get; set; }
     }
 
     public sealed class AppOptions
@@ -41,10 +67,14 @@ namespace GeminiApprove
         public int Depth = 40;
         public double[] PressDelay = new[] { 0.4, 1.2 };
         public double[] FollowDelay = new[] { 0.4, 1.2 };
+        public double[] ContinueDelay = new[] { 1.0, 2.0 };
         public string Filter = null;
         public bool All = false;
         public bool Verbose = false;
         public string ConfigPath = null;
+        public string StatsPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "gemini-approve", "continue-stats.json");
 
         private readonly Random _rng = new Random();
 
@@ -64,6 +94,33 @@ namespace GeminiApprove
             if (cfg.switchBack.HasValue) Machine.SwitchBack = cfg.switchBack.Value;
             if (cfg.followCooldown.HasValue) Machine.FollowCooldown = cfg.followCooldown.Value;
             if (cfg.followIdleBackoff.HasValue) Machine.FollowIdleBackoff = cfg.followIdleBackoff.Value;
+
+            if (cfg.autoContinue != null)
+            {
+                AutoContinueConfigData ac = cfg.autoContinue;
+                bool enabled = ac.enabled.HasValue ? ac.enabled.Value : Policy.AutoContinue.Enabled;
+                Policy.AutoContinue.Enabled = enabled;
+                Machine.AutoContinue = enabled;
+
+                if (ac.checkOnComplete.HasValue) Machine.CheckOnComplete = ac.checkOnComplete.Value;
+                if (ac.minRunSeconds.HasValue) Machine.ContinueMinRunSeconds = ac.minRunSeconds.Value;
+                if (ac.adaptiveMinRun.HasValue) Machine.ContinueAdaptiveMinRun = ac.adaptiveMinRun.Value;
+                if (ac.maxMinRunSeconds.HasValue) Machine.ContinueMaxMinRunSeconds = ac.maxMinRunSeconds.Value;
+                if (ac.adaptiveRatio.HasValue) Machine.ContinueAdaptiveRatio = ac.adaptiveRatio.Value;
+                if (ac.adaptiveMinSamples.HasValue) Machine.ContinueAdaptiveMinSamples = ac.adaptiveMinSamples.Value;
+                if (ac.adaptiveWindow.HasValue) Machine.ContinueAdaptiveWindow = ac.adaptiveWindow.Value;
+                if (ac.message != null)
+                {
+                    Policy.AutoContinue.Message = ac.message;
+                    Machine.ContinueMessage = ac.message;
+                }
+                if (ac.matchPhrases != null) Policy.AutoContinue.MatchPhrases = new List<string>(ac.matchPhrases);
+                if (ac.sendButtonLabels != null) Policy.AutoContinue.SendButtonLabels = new List<string>(ac.sendButtonLabels);
+                if (ac.stopButtonLabels != null) Policy.AutoContinue.StopButtonLabels = new List<string>(ac.stopButtonLabels);
+                if (ac.cooldown.HasValue) Machine.ContinueCooldown = ac.cooldown.Value;
+                if (ac.maxConsecutive.HasValue) Machine.ContinueMaxConsecutive = ac.maxConsecutive.Value;
+                if (ac.delay != null) ContinueDelay = ac.delay.ToArray();
+            }
         }
 
         public void ParseArgs(string[] args)
@@ -81,6 +138,19 @@ namespace GeminiApprove
                     case "--once": Machine.Once = true; break;
                     case "--no-follow": Machine.Follow = false; break;
                     case "--no-switch-back": Machine.SwitchBack = false; break;
+                    case "--auto-continue":
+                        Machine.AutoContinue = true;
+                        Policy.AutoContinue.Enabled = true;
+                        break;
+                    case "--no-auto-continue":
+                        Machine.AutoContinue = false;
+                        Policy.AutoContinue.Enabled = false;
+                        break;
+                    case "--continue-message":
+                        string cmsg = NextValue(args, ref i, arg);
+                        Machine.ContinueMessage = cmsg;
+                        Policy.AutoContinue.Message = cmsg;
+                        break;
                     case "--all": All = true; break;
                     case "--verbose": Verbose = true; break;
                     case "--filter": Filter = NextValue(args, ref i, arg); break;
@@ -124,15 +194,57 @@ namespace GeminiApprove
                 throw new ArgumentException("intervalMs 必须在 100..60000，maxDepth 必须在 1..80");
             ValidateDelayRange("pressDelay", PressDelay);
             ValidateDelayRange("followDelay", FollowDelay);
-            if (Machine.FollowCooldown < 0 || Machine.FollowCooldown > 86400 ||
-                Machine.FollowIdleBackoff < 0 || Machine.FollowIdleBackoff > 86400)
-                throw new ArgumentException("切换冷却和退避必须在 0..86400 秒");
+            ValidateDelayRange("autoContinue.delay", ContinueDelay);
+
+            double[] durations = new[]
+            {
+                Machine.FollowCooldown,
+                Machine.FollowIdleBackoff,
+                Machine.ContinueCooldown,
+                Machine.ContinueMinRunSeconds,
+                Machine.ContinueMaxMinRunSeconds
+            };
+            foreach (double d in durations)
+            {
+                if (d < 0 || d > 86400)
+                    throw new ArgumentException("冷却和退避必须在 0..86400 秒");
+            }
+            if (Machine.ContinueMaxMinRunSeconds < Machine.ContinueMinRunSeconds)
+                throw new ArgumentException("autoContinue.maxMinRunSeconds 不能小于 minRunSeconds");
+            if (Machine.ContinueAdaptiveRatio < 0.1 || Machine.ContinueAdaptiveRatio > 1.0)
+                throw new ArgumentException("autoContinue.adaptiveRatio 必须在 0.1..1.0");
+            if (Machine.ContinueAdaptiveMinSamples < 1 || Machine.ContinueAdaptiveMinSamples > 100 ||
+                Machine.ContinueAdaptiveWindow < 1 || Machine.ContinueAdaptiveWindow > 200)
+                throw new ArgumentException("autoContinue 自适应样本数/窗口大小超出有效范围");
+            if (Machine.ContinueMaxConsecutive < 1 || Machine.ContinueMaxConsecutive > 100)
+                throw new ArgumentException("autoContinue.maxConsecutive 必须在 1..100");
+
+            Machine.ContinueMessage = (Machine.ContinueMessage ?? "").Trim();
+            Policy.AutoContinue.Message = Machine.ContinueMessage;
+            if (Machine.AutoContinue && string.IsNullOrEmpty(Machine.ContinueMessage))
+                throw new ArgumentException("autoContinue.message 不能为空");
 
             Policy.Allow = CleanLabels(Policy.Allow);
             Policy.Prefer = CleanLabels(Policy.Prefer);
             Policy.Deny = CleanLabels(Policy.Deny);
             Policy.Reject = CleanLabels(Policy.Reject);
             Policy.Attention = CleanLabels(Policy.Attention);
+
+            Policy.AutoContinue.MatchPhrases = (Policy.AutoContinue.MatchPhrases ?? new List<string>())
+                .Select(s => (s ?? "").Trim())
+                .Where(s => !string.IsNullOrEmpty(s))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            Policy.AutoContinue.SendButtonLabels = (Policy.AutoContinue.SendButtonLabels ?? new List<string>())
+                .Select(AutoContinuePolicy.ButtonLabel)
+                .Where(s => !string.IsNullOrEmpty(s))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            Policy.AutoContinue.StopButtonLabels = (Policy.AutoContinue.StopButtonLabels ?? new List<string>())
+                .Select(AutoContinuePolicy.ButtonLabel)
+                .Where(s => !string.IsNullOrEmpty(s))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
         }
 
         private static void ValidateDelayRange(string name, double[] range)
@@ -159,7 +271,8 @@ namespace GeminiApprove
         {
             double p = PressDelay[0] + _rng.NextDouble() * (PressDelay[1] - PressDelay[0]);
             double n = FollowDelay[0] + _rng.NextDouble() * (FollowDelay[1] - FollowDelay[0]);
-            return new Delay { Press = p, Navigation = n };
+            double c = ContinueDelay[0] + _rng.NextDouble() * (ContinueDelay[1] - ContinueDelay[0]);
+            return new Delay { Press = p, Navigation = n, SendContinue = c };
         }
     }
 
@@ -269,7 +382,6 @@ namespace GeminiApprove
 
             try
             {
-                // Pre-scan for --config so config loads before CLI overrides
                 string explicitConfig = null;
                 for (int i = 0; i < args.Length - 1; i++)
                 {
@@ -284,6 +396,11 @@ namespace GeminiApprove
                     ConfigData cfg = serializer.Deserialize<ConfigData>(json);
                     options.LoadConfig(cfg);
                     options.ConfigPath = configPath;
+                    string cfgDir = Path.GetDirectoryName(configPath);
+                    if (!string.IsNullOrEmpty(cfgDir))
+                    {
+                        options.StatsPath = Path.Combine(cfgDir, "continue-stats.json");
+                    }
                 }
 
                 options.ParseArgs(args);
@@ -313,7 +430,6 @@ namespace GeminiApprove
                     return 0;
                 }
 
-                // Single-instance guard for daemon / normal run
                 Mutex mutex = null;
                 bool acquired = true;
                 if (!options.Machine.DryRun && !options.Machine.Once)
@@ -365,9 +481,57 @@ namespace GeminiApprove
             return null;
         }
 
+        private static List<double> LoadContinueStats(string path)
+        {
+            var result = new List<double>();
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return result;
+            try
+            {
+                string json = File.ReadAllText(path, Encoding.UTF8);
+                var serializer = new JavaScriptSerializer();
+                PersistedContinueStats stats = serializer.Deserialize<PersistedContinueStats>(json);
+                if (stats != null && stats.samples != null)
+                {
+                    foreach (double s in stats.samples)
+                    {
+                        if (!double.IsNaN(s) && !double.IsInfinity(s) && s > 0)
+                            result.Add(s);
+                    }
+                }
+            }
+            catch { }
+            return result;
+        }
+
+        private static void SaveContinueStats(string path, List<double> samples, Logger logger)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            try
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                var payload = new PersistedContinueStats
+                {
+                    samples = samples ?? new List<double>(),
+                    updatedAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture)
+                };
+                var serializer = new JavaScriptSerializer();
+                string json = serializer.Serialize(payload);
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, json, new UTF8Encoding(false));
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(tmp, path);
+            }
+            catch (Exception ex)
+            {
+                if (logger != null) logger.Log("保存自动继续统计失败：" + ex.Message);
+            }
+        }
+
         private static void RunLoop(AppOptions options, Logger logger)
         {
-            var machine = new ApprovalMachine(options.Machine);
+            List<double> initialSamples = LoadContinueStats(options.StatsPath);
+            var machine = new ApprovalMachine(options.Machine, initialSamples);
             UiaSession session = null;
             string lastStatus = "";
             string lastSummary = null;
@@ -431,9 +595,13 @@ namespace GeminiApprove
                         session.OnChange = () => wakeEvent.Set();
                         session.StartObserving(windows);
                     }
+                    int sampleCount = machine.ContinueTimingSamples.Count;
+                    string sampleInfo = sampleCount > 0 ? "(" + sampleCount + "样本)" : "";
                     status(options.Mode.ToString().ToLowerInvariant() + " 启动 windows=" + windows.Count +
                            " UIAObserver=" + session.Observing +
                            " dry-run=" + options.Machine.DryRun +
+                           " auto-continue=" + options.Machine.AutoContinue +
+                           " min-run=" + (int)machine.EffectiveMinRunSeconds + "s" + sampleInfo +
                            (string.IsNullOrEmpty(options.ConfigPath) ? "" : " config=" + options.ConfigPath));
                 }
 
@@ -449,8 +617,11 @@ namespace GeminiApprove
                           " 完整=" + snapshot.Windows.Count(w => w.Complete) +
                           " 选中会话=" + snapshot.Windows.Count(w => w.Scope != null) +
                           " 空闲输入框=" + snapshot.Windows.Count(w => w.ComposerEmpty) +
+                          " 生成中=" + snapshot.Windows.Count(w => w.IsGenerating) +
                           " 待处理=" + snapshot.Windows.Sum(w => w.Rows != null ? w.Rows.Count(r => r.Attention) : 0) +
-                          " 确认卡=" + snapshot.Windows.Sum(w => w.Cards.Count)
+                          " 后台运行=" + snapshot.Windows.Sum(w => w.Rows != null ? w.Rows.Count(r => r.InProgress) : 0) +
+                          " 确认卡=" + snapshot.Windows.Sum(w => w.Cards.Count) +
+                          " 自动继续候选=" + snapshot.Windows.Count(w => w.ContinuePrompt != null)
                         : "窗口列表不可读";
                     if (session.ReadIssues.Count > 0)
                         summary += " 诊断=" + string.Join(",", session.ReadIssues.OrderBy(x => x));
@@ -465,6 +636,13 @@ namespace GeminiApprove
 
                 Step step = machine.Tick(snapshot, now, options.NextDelay());
                 if (!string.IsNullOrEmpty(step.Message)) logger.Log(step.Message);
+                if (step.RecordedContinueRun.HasValue)
+                {
+                    SaveContinueStats(options.StatsPath, machine.ContinueTimingSamples, logger);
+                    logger.Log("已记录单轮上限耗时 " + (int)step.RecordedContinueRun.Value + "s（样本=" +
+                               machine.ContinueTimingSamples.Count + "，当前切屏阈值=" +
+                               (int)machine.EffectiveMinRunSeconds + "s）");
+                }
                 if (options.Verbose && step.Timings.Count > 0)
                 {
                     foreach (StepTiming t in step.Timings)
@@ -481,6 +659,8 @@ namespace GeminiApprove
                         failure = session.Press(step.Action.Approval);
                     else if (step.Action.Kind == ActionKind.Navigate)
                         failure = session.Navigate(step.Action.Navigation);
+                    else if (step.Action.Kind == ActionKind.SendContinue)
+                        failure = session.SendContinue(step.Action.Continue);
 
                     if (failure.HasValue)
                     {
@@ -492,7 +672,6 @@ namespace GeminiApprove
                 if (step.Done) break;
 
                 double waitSec = step.Rescan ? 0.08 : machine.WakeInterval(Uptime(), options.IntervalSeconds);
-                // Back off gently if UIA scanning itself is slow
                 double scanSec = now - scanStart;
                 if (machine.Idle && scanSec > 0.5)
                     waitSec = Math.Max(waitSec, Math.Min(15.0, scanSec * 3.0));
@@ -511,11 +690,14 @@ namespace GeminiApprove
             Console.WriteLine("  observe              UIA 事件唤醒 + 轮询兜底（默认）");
             Console.WriteLine("  watch                纯轮询模式");
             Console.WriteLine("  dump [--all] [--filter <词>]  打印当前 Gemini 窗口 UIA 节点");
-            Console.WriteLine("  --dry-run            仅观察不点击");
-            Console.WriteLine("  --once               确认一次卡片消失后退出");
+            Console.WriteLine("  --dry-run            仅观察不点击、不切换、不自动发送");
+            Console.WriteLine("  --once               确认一次卡片消失或自动继续后退出");
             Console.WriteLine("  --verbose            打印详细快照与耗时日志");
             Console.WriteLine("  --no-follow          不自动切到「需要注意」会话");
             Console.WriteLine("  --no-switch-back     处理后不切回原会话");
+            Console.WriteLine("  --auto-continue      启用步数上限自动发送「继续」");
+            Console.WriteLine("  --no-auto-continue   禁用步数上限自动发送「继续」");
+            Console.WriteLine("  --continue-message <词>  自定义自动继续发送文本（默认：继续）");
             Console.WriteLine("  --interval-ms <ms>   空闲轮询间隔（100..60000）");
             Console.WriteLine("  --depth <n>          UIA 树最大深度（1..80）");
             Console.WriteLine("  --config <path>      指定 config.json 路径");

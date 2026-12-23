@@ -32,8 +32,20 @@ Copy-Item -Force $CliSrc (Join-Path $InstallDir 'gemini-approve.exe')
 Copy-Item -Force $DaemonSrc (Join-Path $InstallDir 'gemini-approvew.exe')
 
 $CfgDst = Join-Path $InstallDir 'config.json'
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 if (-not (Test-Path $CfgDst)) {
     Copy-Item -Force $CfgSrc $CfgDst
+} else {
+    # Backfill autoContinue section on upgrade if missing in pre-existing config.json
+    $existingRaw = [System.IO.File]::ReadAllText($CfgDst, [System.Text.Encoding]::UTF8)
+    $existingObj = $existingRaw | ConvertFrom-Json
+    if ($null -eq $existingObj.PSObject.Properties['autoContinue']) {
+        $defaultObj = ([System.IO.File]::ReadAllText($CfgSrc, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+        $existingObj | Add-Member -NotePropertyName 'autoContinue' -NotePropertyValue $defaultObj.autoContinue
+        $mergedJson = $existingObj | ConvertTo-Json -Depth 10
+        [System.IO.File]::WriteAllText($CfgDst, $mergedJson, $Utf8NoBom)
+        Write-Host "Upgraded config.json with default autoContinue block: $CfgDst"
+    }
 }
 
 $DaemonExe = Join-Path $InstallDir 'gemini-approvew.exe'
@@ -59,7 +71,7 @@ Register-ScheduledTask `
     -Trigger $Trigger `
     -Settings $Settings `
     -Principal $Principal `
-    -Description 'Gemini Desktop (Windows) auto-approval daemon (WGooold/gemini-approve Windows port)' `
+    -Description 'Gemini Desktop (Windows) auto-approval and step-limit auto-continue daemon' `
     -Force | Out-Null
 
 Start-ScheduledTask -TaskName $TaskName

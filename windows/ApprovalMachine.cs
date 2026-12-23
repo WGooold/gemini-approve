@@ -4,6 +4,46 @@ using System.Linq;
 
 namespace GeminiApprove
 {
+    public sealed class ContinueTimingStats
+    {
+        public List<double> Samples = new List<double>();
+        public int WindowSize = 20;
+        public int MinSamples = 5;
+        public double Ratio = 0.5;
+        public double FloorSeconds = 180.0;
+        public double CeilingSeconds = 900.0;
+
+        public double EffectiveMinRunSeconds
+        {
+            get
+            {
+                double floor = Math.Max(0.0, FloorSeconds);
+                if (Samples == null || Samples.Count < MinSamples || Samples.Count == 0)
+                    return floor;
+
+                List<double> sorted = Samples.OrderBy(x => x).ToList();
+                int mid = sorted.Count / 2;
+                double median = (sorted.Count % 2 == 0)
+                    ? (sorted[mid - 1] + sorted[mid]) / 2.0
+                    : sorted[mid];
+                double ceiling = Math.Max(floor, CeilingSeconds);
+                return Math.Min(Math.Max(median * Ratio, floor), ceiling);
+            }
+        }
+
+        public void Record(double duration)
+        {
+            if (double.IsNaN(duration) || double.IsInfinity(duration) || duration <= 0.0)
+                return;
+            Samples.Add(duration);
+            int cap = Math.Max(1, WindowSize);
+            if (Samples.Count > cap)
+            {
+                Samples.RemoveRange(0, Samples.Count - cap);
+            }
+        }
+    }
+
     public sealed class MachineOptions
     {
         public bool Follow = true;
@@ -12,6 +52,18 @@ namespace GeminiApprove
         public bool Once = false;
         public double FollowCooldown = 120.0;
         public double FollowIdleBackoff = 600.0;
+
+        public bool AutoContinue = false;
+        public bool CheckOnComplete = true;
+        public double ContinueMinRunSeconds = 180.0;
+        public bool ContinueAdaptiveMinRun = true;
+        public double ContinueMaxMinRunSeconds = 900.0;
+        public double ContinueAdaptiveRatio = 0.5;
+        public int ContinueAdaptiveMinSamples = 5;
+        public int ContinueAdaptiveWindow = 20;
+        public string ContinueMessage = "继续";
+        public double ContinueCooldown = 20.0;
+        public int ContinueMaxConsecutive = 10;
     }
 
     public sealed class Navigation : IEquatable<Navigation>
@@ -19,23 +71,40 @@ namespace GeminiApprove
         public Scope From;
         public string To;
         public bool Returning;
+        public bool CompletionCheck;
 
         public bool Equals(Navigation other)
         {
             if (ReferenceEquals(other, null)) return false;
             return From == other.From &&
                    string.Equals(To, other.To, StringComparison.Ordinal) &&
-                   Returning == other.Returning;
+                   Returning == other.Returning &&
+                   CompletionCheck == other.CompletionCheck;
+        }
+
+        public override bool Equals(object obj) { return Equals(obj as Navigation); }
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                int h = From != null ? From.GetHashCode() : 0;
+                h = (h * 397) ^ (To != null ? To.GetHashCode() : 0);
+                h = (h * 397) ^ (Returning ? 1 : 0);
+                h = (h * 397) ^ (CompletionCheck ? 1 : 0);
+                return h;
+            }
         }
     }
 
-    public enum ActionKind { Press, Navigate }
+    public enum ActionKind { Press, Navigate, SendContinue }
 
     public sealed class MachineAction
     {
         public ActionKind Kind;
         public Approval Approval;
         public Navigation Navigation;
+        public ContinueIntent Continue;
 
         public static MachineAction Press(Approval approval)
         {
@@ -46,6 +115,11 @@ namespace GeminiApprove
         {
             return new MachineAction { Kind = ActionKind.Navigate, Navigation = nav };
         }
+
+        public static MachineAction SendContinue(ContinueIntent intent)
+        {
+            return new MachineAction { Kind = ActionKind.SendContinue, Continue = intent };
+        }
     }
 
     public enum DispatchFailure { Stale, Rejected }
@@ -54,6 +128,7 @@ namespace GeminiApprove
     {
         public double Press;
         public double Navigation;
+        public double SendContinue;
     }
 
     public sealed class StepTiming
@@ -68,6 +143,7 @@ namespace GeminiApprove
         public string Message;
         public bool Done;
         public bool Rescan;
+        public double? RecordedContinueRun;
         public List<StepTiming> Timings = new List<StepTiming>();
     }
 
@@ -84,6 +160,7 @@ namespace GeminiApprove
             public double QuietUntil;
             public bool SawCard;
             public bool StopAfterReturn;
+            public bool IsCompletionCheck;
         }
 
         private sealed class PressPlan
@@ -102,11 +179,40 @@ namespace GeminiApprove
             public double? AbsentSince;
         }
 
+        private sealed class ContinuePlan
+        {
+            public ContinueIntent Intent;
+            public Trip Trip;
+            public double DiscoveredAt;
+            public double Due;
+        }
+
+        private sealed class ContinueAttempt
+        {
+            public ContinuePlan Plan;
+            public double Deadline;
+            public double? ConfirmedSince;
+        }
+
+        private sealed class ConsecutiveRecord
+        {
+            public int Count;
+            public double LastAt;
+        }
+
+        private sealed class RunDurationRecord
+        {
+            public double Duration;
+            public double EndedAt;
+        }
+
         private enum StateKind
         {
             Idle,
             PressScheduled,
             VerifyingPress,
+            ContinueScheduled,
+            VerifyingContinue,
             FollowScheduled,
             AwaitingArrival,
             Visiting,
@@ -124,6 +230,7 @@ namespace GeminiApprove
 
         private const double RefreshBudget = 15.0;
         private const double VerificationBudget = 12.0;
+        private const double ConsecutiveResetWindow = 600.0;
         private const double RecheckGap = 0.12;
         private const double ActivePoll = 0.15;
 
@@ -131,19 +238,52 @@ namespace GeminiApprove
         private StateKind _state = StateKind.Idle;
         private PressPlan _pressPlan;
         private PressAttempt _pressAttempt;
+        private ContinuePlan _continuePlan;
+        private ContinueAttempt _continueAttempt;
         private Trip _trip;
         private double _due;
         private double _deadline;
 
         private readonly Dictionary<CardID, Suppression> _suppressed = new Dictionary<CardID, Suppression>();
+        private readonly Dictionary<ContinuePrompt, Suppression> _suppressedContinues = new Dictionary<ContinuePrompt, Suppression>();
+        private readonly Dictionary<Scope, double> _continueAfter = new Dictionary<Scope, double>();
+        private readonly Dictionary<Scope, ConsecutiveRecord> _consecutiveContinues = new Dictionary<Scope, ConsecutiveRecord>();
         private readonly Dictionary<Scope, double> _followAfter = new Dictionary<Scope, double>();
         private readonly Dictionary<Scope, double> _followClearableAt = new Dictionary<Scope, double>();
+        private readonly Dictionary<Scope, double> _runningSince = new Dictionary<Scope, double>();
+        private readonly Dictionary<Scope, RunDurationRecord> _lastRunDuration = new Dictionary<Scope, RunDurationRecord>();
+        private readonly List<Scope> _pendingCompletionChecks = new List<Scope>();
+        private readonly ContinueTimingStats _timingStats;
         private readonly Dictionary<Scope, int> _emptyVisits = new Dictionary<Scope, int>();
         private readonly Dictionary<int, double> _navigationQuietUntil = new Dictionary<int, double>();
 
-        public ApprovalMachine(MachineOptions options)
+        public ApprovalMachine(MachineOptions options, IEnumerable<double> initialTimingSamples = null)
         {
             _options = options;
+            _timingStats = new ContinueTimingStats
+            {
+                WindowSize = options.ContinueAdaptiveWindow,
+                MinSamples = options.ContinueAdaptiveMinSamples,
+                Ratio = options.ContinueAdaptiveRatio,
+                FloorSeconds = options.ContinueMinRunSeconds,
+                CeilingSeconds = options.ContinueMaxMinRunSeconds
+            };
+            if (initialTimingSamples != null)
+            {
+                foreach (double s in initialTimingSamples) _timingStats.Record(s);
+            }
+        }
+
+        public List<double> ContinueTimingSamples { get { return new List<double>(_timingStats.Samples); } }
+
+        public double EffectiveMinRunSeconds
+        {
+            get
+            {
+                return _options.ContinueAdaptiveMinRun
+                    ? _timingStats.EffectiveMinRunSeconds
+                    : _options.ContinueMinRunSeconds;
+            }
         }
 
         public bool Idle { get { return _state == StateKind.Idle; } }
@@ -156,6 +296,8 @@ namespace GeminiApprove
                 {
                     case StateKind.PressScheduled: return _pressPlan.Approval.Card.Scope.Window;
                     case StateKind.VerifyingPress: return _pressAttempt.Plan.Approval.Card.Scope.Window;
+                    case StateKind.ContinueScheduled: return _continuePlan.Intent.Prompt.Scope.Window;
+                    case StateKind.VerifyingContinue: return _continueAttempt.Plan.Intent.Prompt.Scope.Window;
                     case StateKind.FollowScheduled:
                     case StateKind.AwaitingArrival:
                     case StateKind.Visiting:
@@ -178,6 +320,8 @@ namespace GeminiApprove
                     return idleInterval;
                 case StateKind.PressScheduled:
                     return ScheduledWake(_pressPlan.Due, now, active);
+                case StateKind.ContinueScheduled:
+                    return ScheduledWake(_continuePlan.Due, now, active);
                 case StateKind.FollowScheduled:
                 case StateKind.ReturnScheduled:
                     return ScheduledWake(_due, now, active);
@@ -210,10 +354,18 @@ namespace GeminiApprove
             _state = StateKind.Idle;
             _pressPlan = null;
             _pressAttempt = null;
+            _continuePlan = null;
+            _continueAttempt = null;
             _trip = null;
             _suppressed.Clear();
+            _suppressedContinues.Clear();
+            _continueAfter.Clear();
+            _consecutiveContinues.Clear();
             _followAfter.Clear();
             _followClearableAt.Clear();
+            _runningSince.Clear();
+            _lastRunDuration.Clear();
+            _pendingCompletionChecks.Clear();
             _emptyVisits.Clear();
             _navigationQuietUntil.Clear();
             return new Step();
@@ -244,6 +396,23 @@ namespace GeminiApprove
                         }
                         if (SchedulePress(card, w, null, now, delay)) return new Step();
                     }
+                    foreach (WindowView w in readable)
+                    {
+                        ContinueIntent intent = NextContinue(w, now);
+                        if (intent == null) continue;
+                        if (_options.DryRun)
+                        {
+                            _suppressedContinues[intent.Prompt] = new Suppression { UntilGone = true, AbsentSince = null };
+                            if (_options.Once) _state = StateKind.Finished;
+                            return new Step
+                            {
+                                Message = "dry-run：发现步数上限提示，将自动发送「" + intent.Message + "」",
+                                Done = _options.Once
+                            };
+                        }
+                        ScheduleContinue(intent, null, now, delay);
+                        return new Step();
+                    }
                     if (!_options.Follow || _options.DryRun) return new Step();
                     foreach (WindowView w in readable)
                     {
@@ -265,11 +434,36 @@ namespace GeminiApprove
                         {
                             var target = new Scope(w.Id, targetRow.Id);
                             double due = now + Math.Max(RecheckGap, delay.Navigation);
-                            _trip = new Trip { Origin = origin, Target = target, DiscoveredAt = now };
+                            _trip = new Trip { Origin = origin, Target = target, DiscoveredAt = now, IsCompletionCheck = false };
                             _due = due;
                             _deadline = due + RefreshBudget;
                             _state = StateKind.FollowScheduled;
                             return new Step();
+                        }
+
+                        if (_options.AutoContinue && _options.CheckOnComplete)
+                        {
+                            Scope completionTarget = _pendingCompletionChecks.FirstOrDefault(candidate =>
+                            {
+                                if (candidate.Window != w.Id || candidate == origin) return false;
+                                RowView cr = w.Row(candidate.Conversation);
+                                return cr != null && cr.Actionable && !cr.InProgress;
+                            });
+                            if (completionTarget != null)
+                            {
+                                double due = now + Math.Max(RecheckGap, delay.Navigation);
+                                _trip = new Trip
+                                {
+                                    Origin = origin,
+                                    Target = completionTarget,
+                                    DiscoveredAt = now,
+                                    IsCompletionCheck = true
+                                };
+                                _due = due;
+                                _deadline = due + RefreshBudget;
+                                _state = StateKind.FollowScheduled;
+                                return new Step();
+                            }
                         }
                     }
                     return new Step();
@@ -333,6 +527,97 @@ namespace GeminiApprove
                         return new Step();
                     }
 
+                case StateKind.ContinueScheduled:
+                    {
+                        ContinuePlan plan = _continuePlan;
+                        Scope scope = plan.Intent.Prompt.Scope;
+                        if (snapshot.Lost(scope))
+                        {
+                            if (plan.Trip != null) return Finish(plan.Trip, "会话已变化，不自动切回");
+                            return Reset();
+                        }
+                        if (now >= plan.Due + RefreshBudget) return Resume(plan.Trip, now);
+                        WindowView w = snapshot.Window(scope.Window);
+                        if (w == null || w.Scope != scope) return new Step();
+                        if (w.Cards.Count > 0 || w.IsGenerating || !w.ComposerEmpty ||
+                            w.ContinuePrompt != plan.Intent.Prompt)
+                        {
+                            return Resume(plan.Trip, now);
+                        }
+                        if (now < plan.Due) return new Step();
+
+                        _continueAttempt = new ContinueAttempt
+                        {
+                            Plan = plan,
+                            Deadline = now + VerificationBudget,
+                            ConfirmedSince = null
+                        };
+                        _state = StateKind.VerifyingContinue;
+                        var step = new Step { Action = MachineAction.SendContinue(plan.Intent) };
+                        step.Timings.Add(new StepTiming { Stage = "发现步数上限→自动继续复核", StartedAt = plan.DiscoveredAt });
+                        return step;
+                    }
+
+                case StateKind.VerifyingContinue:
+                    {
+                        ContinueAttempt attempt = _continueAttempt;
+                        ContinuePlan plan = attempt.Plan;
+                        ContinuePrompt prompt = plan.Intent.Prompt;
+                        Scope scope = prompt.Scope;
+                        if (snapshot.Lost(scope))
+                        {
+                            if (plan.Trip != null) return Finish(plan.Trip, "自动继续未确认：会话或窗口已变化，不自动切回");
+                            return Reset("自动继续未确认：会话或窗口已变化");
+                        }
+                        WindowView w = snapshot.Window(scope.Window);
+                        bool isReadable = w != null && w.Scope == scope;
+                        bool progressed = isReadable && (w.IsGenerating || w.ContinuePrompt != prompt);
+                        if (now <= attempt.Deadline && progressed)
+                        {
+                            if (attempt.ConfirmedSince.HasValue && now - attempt.ConfirmedSince.Value >= 0.30)
+                            {
+                                _suppressedContinues[prompt] = new Suppression { UntilGone = true, AbsentSince = null };
+                                _continueAfter[scope] = now + _options.ContinueCooldown;
+
+                                ConsecutiveRecord prev;
+                                int prevCount = (_consecutiveContinues.TryGetValue(scope, out prev) &&
+                                                 now - prev.LastAt <= ConsecutiveResetWindow)
+                                    ? prev.Count
+                                    : 0;
+                                int nextCount = prevCount + 1;
+                                _consecutiveContinues[scope] = new ConsecutiveRecord { Count = nextCount, LastAt = now };
+
+                                double? recorded = null;
+                                RunDurationRecord lastRun;
+                                if (_lastRunDuration.TryGetValue(scope, out lastRun))
+                                {
+                                    _lastRunDuration.Remove(scope);
+                                    if (now - lastRun.EndedAt <= 180.0)
+                                    {
+                                        _timingStats.Record(lastRun.Duration);
+                                        recorded = lastRun.Duration;
+                                    }
+                                }
+
+                                Step step = Resume(plan.Trip, now, true,
+                                    "已自动发送「" + plan.Intent.Message + "」（连续第 " + nextCount + " 次）");
+                                step.RecordedContinueRun = recorded;
+                                return step;
+                            }
+                            if (!attempt.ConfirmedSince.HasValue) attempt.ConfirmedSince = now;
+                            return new Step();
+                        }
+                        if (now >= attempt.Deadline)
+                        {
+                            double retryWait = Math.Max(8.0, _options.ContinueCooldown);
+                            _suppressedContinues[prompt] = new Suppression { UntilGone = false, RetryAt = now + retryWait };
+                            return Resume(plan.Trip, now, false,
+                                "自动继续未确认：界面未开始生成，" + (int)retryWait + " 秒后再检查");
+                        }
+                        attempt.ConfirmedSince = null;
+                        return new Step();
+                    }
+
                 case StateKind.FollowScheduled:
                     {
                         Trip trip = _trip;
@@ -341,22 +626,39 @@ namespace GeminiApprove
                         if (w == null || w.Scope != trip.Origin) return new Step();
                         RowView originRow = w.Row(trip.Origin.Conversation);
                         RowView targetRow = w.Row(trip.Target.Conversation);
-                        if (w.Cards.Count > 0 || originRow == null || !originRow.Actionable ||
-                            targetRow == null || !targetRow.Attention || !targetRow.Actionable)
+                        bool targetEligible = targetRow != null && targetRow.Actionable &&
+                                              (trip.IsCompletionCheck ? !targetRow.InProgress : targetRow.Attention);
+                        if (w.Cards.Count > 0 || originRow == null || !originRow.Actionable || !targetEligible)
                         {
+                            if (trip.IsCompletionCheck)
+                                _pendingCompletionChecks.RemoveAll(s => s == trip.Target);
                             return Reset();
                         }
                         if (now < _due) return new Step();
 
-                        _followAfter[trip.Target] = now + _options.FollowCooldown;
-                        _followClearableAt[trip.Target] = now + 3.0;
+                        if (trip.IsCompletionCheck)
+                        {
+                            _pendingCompletionChecks.RemoveAll(s => s == trip.Target);
+                        }
+                        else
+                        {
+                            _followAfter[trip.Target] = now + _options.FollowCooldown;
+                            _followClearableAt[trip.Target] = now + 3.0;
+                        }
                         trip.SwitchRequestedAt = now;
                         _deadline = now + RefreshBudget;
                         _state = StateKind.AwaitingArrival;
                         var step = new Step
                         {
-                            Action = MachineAction.Navigate(new Navigation { From = trip.Origin, To = trip.Target.Conversation, Returning = false }),
-                            Message = "尝试切到待处理会话 [" + trip.Target.Conversation + "]"
+                            Action = MachineAction.Navigate(new Navigation
+                            {
+                                From = trip.Origin,
+                                To = trip.Target.Conversation,
+                                Returning = false,
+                                CompletionCheck = trip.IsCompletionCheck
+                            }),
+                            Message = (trip.IsCompletionCheck ? "尝试切到刚结束的会话检查 [" : "尝试切到待处理会话 [") +
+                                      trip.Target.Conversation + "]"
                         };
                         step.Timings.Add(new StepTiming { Stage = "发现徽标→切换复核", StartedAt = trip.DiscoveredAt });
                         return step;
@@ -374,11 +676,15 @@ namespace GeminiApprove
                         if (w != null && now <= _deadline)
                         {
                             trip.ArrivedAt = now;
-                            trip.QuietUntil = now + 4.0;
+                            trip.QuietUntil = now + (trip.IsCompletionCheck ? 3.5 : 4.0);
                             trip.End = now + 20.0;
                             _state = StateKind.Visiting;
 
-                            var step = new Step { Message = "已到达待处理会话 [" + trip.Target.Conversation + "]" };
+                            var step = new Step
+                            {
+                                Message = (trip.IsCompletionCheck ? "已到达刚结束的会话 [" : "已到达待处理会话 [") +
+                                          trip.Target.Conversation + "]"
+                            };
                             if (trip.SwitchRequestedAt.HasValue)
                                 step.Timings.Add(new StepTiming { Stage = "切换请求→选中目标", StartedAt = trip.SwitchRequestedAt.Value });
 
@@ -391,6 +697,16 @@ namespace GeminiApprove
                                 trip.ArrivedAt = null;
                                 if (SchedulePress(candidate, w, trip, now, delay) && arr.HasValue)
                                     step.Timings.Add(new StepTiming { Stage = "选中目标→首张可按卡片", StartedAt = arr.Value });
+                            }
+                            else
+                            {
+                                ContinueIntent intent = NextContinue(w, now);
+                                if (intent != null)
+                                {
+                                    trip.SawCard = true;
+                                    _emptyVisits[trip.Target] = 0;
+                                    ScheduleContinue(intent, trip, now, delay);
+                                }
                             }
                             return step;
                         }
@@ -425,18 +741,36 @@ namespace GeminiApprove
                                     }
                                     if (SchedulePress(card, w, trip, now, delay)) return step;
                                 }
+
+                                ContinueIntent intent = NextContinue(w, now);
+                                if (intent != null)
+                                {
+                                    trip.SawCard = true;
+                                    _emptyVisits[trip.Target] = 0;
+                                    ScheduleContinue(intent, trip, now, delay);
+                                    return new Step();
+                                }
                             }
                         }
                         if (!trip.StopAfterReturn && now < Math.Min(trip.QuietUntil, trip.End)) return new Step();
 
-                        int attemptCount;
-                        _emptyVisits.TryGetValue(trip.Target, out attemptCount);
-                        double[] ladder = new[] { 30.0, 60.0, 120.0, Math.Max(120.0, _options.FollowIdleBackoff) };
-                        double retry = trip.SawCard ? _options.FollowCooldown : ladder[Math.Min(attemptCount, ladder.Length - 1)];
-                        _emptyVisits[trip.Target] = trip.SawCard ? 0 : attemptCount + 1;
-                        _followAfter[trip.Target] = now + retry;
-                        _followClearableAt[trip.Target] = now + 3.0;
-                        string msg = trip.SawCard ? null : "目标未发现确认卡，" + (int)retry + " 秒后再看";
+                        string msg;
+                        if (trip.IsCompletionCheck)
+                        {
+                            msg = trip.SawCard ? null : "刚结束的会话无需继续，准备切回";
+                        }
+                        else
+                        {
+                            int attemptCount;
+                            _emptyVisits.TryGetValue(trip.Target, out attemptCount);
+                            double[] ladder = new[] { 30.0, 60.0, 120.0, Math.Max(120.0, _options.FollowIdleBackoff) };
+                            double retry = trip.SawCard ? _options.FollowCooldown : ladder[Math.Min(attemptCount, ladder.Length - 1)];
+                            _emptyVisits[trip.Target] = trip.SawCard ? 0 : attemptCount + 1;
+                            _followAfter[trip.Target] = now + retry;
+                            _followClearableAt[trip.Target] = now + 3.0;
+                            msg = trip.SawCard ? null : "目标未发现确认卡，" + (int)retry + " 秒后再看";
+                        }
+
                         if (!_options.SwitchBack) return Finish(trip, msg);
 
                         _due = now + Math.Max(RecheckGap, delay.Navigation);
@@ -470,6 +804,15 @@ namespace GeminiApprove
                                 }
                                 if (SchedulePress(card, w, trip, now, delay)) return step;
                             }
+
+                            ContinueIntent intent = NextContinue(w, now);
+                            if (intent != null)
+                            {
+                                trip.SawCard = true;
+                                _emptyVisits[trip.Target] = 0;
+                                ScheduleContinue(intent, trip, now, delay);
+                                return new Step();
+                            }
                         }
                         if (now < _due) return new Step();
 
@@ -477,7 +820,12 @@ namespace GeminiApprove
                         _state = StateKind.VerifyingReturn;
                         return new Step
                         {
-                            Action = MachineAction.Navigate(new Navigation { From = trip.Target, To = trip.Origin.Conversation, Returning = true })
+                            Action = MachineAction.Navigate(new Navigation
+                            {
+                                From = trip.Target,
+                                To = trip.Origin.Conversation,
+                                Returning = true
+                            })
                         };
                     }
 
@@ -517,6 +865,19 @@ namespace GeminiApprove
                 if (plan.Trip != null) return Finish(plan.Trip, "已取消按压及切回：界面在发出动作前变化");
                 return Reset("已取消按压：界面在发出动作前变化");
             }
+            if (_state == StateKind.VerifyingContinue && action.Kind == ActionKind.SendContinue &&
+                _continueAttempt != null && _continueAttempt.Plan.Intent == action.Continue)
+            {
+                ContinuePlan plan = _continueAttempt.Plan;
+                if (reason == DispatchFailure.Rejected)
+                {
+                    double retryWait = Math.Max(8.0, _options.ContinueCooldown);
+                    _suppressedContinues[action.Continue.Prompt] = new Suppression { UntilGone = false, RetryAt = now + retryWait };
+                    return Resume(plan.Trip, now, false, "自动发送被辅助功能接口拒绝，退避后再检查");
+                }
+                if (plan.Trip != null) return Finish(plan.Trip, "已取消自动继续及切回：界面在发出动作前变化");
+                return Reset("已取消自动继续：界面在发出动作前变化");
+            }
             if (_state == StateKind.AwaitingArrival && action.Kind == ActionKind.Navigate &&
                 _trip != null && !action.Navigation.Returning &&
                 action.Navigation.From == _trip.Origin && action.Navigation.To == _trip.Target.Conversation)
@@ -551,6 +912,34 @@ namespace GeminiApprove
             return null;
         }
 
+        private ContinueIntent NextContinue(WindowView w, double now)
+        {
+            if (!_options.AutoContinue || string.IsNullOrEmpty(_options.ContinueMessage)) return null;
+            Scope scope = w.Scope;
+            if (scope == null || w.Cards.Count > 0 || w.IsGenerating || !w.ComposerEmpty) return null;
+            ContinuePrompt prompt = w.ContinuePrompt;
+            if (prompt == null || prompt.Scope != scope) return null;
+
+            double after;
+            if (_continueAfter.TryGetValue(scope, out after) && now < after) return null;
+
+            ConsecutiveRecord rec;
+            if (_consecutiveContinues.TryGetValue(scope, out rec) &&
+                now - rec.LastAt <= ConsecutiveResetWindow &&
+                rec.Count >= _options.ContinueMaxConsecutive)
+            {
+                return null;
+            }
+
+            Suppression sup;
+            if (_suppressedContinues.TryGetValue(prompt, out sup))
+            {
+                if (sup.UntilGone || now < sup.RetryAt) return null;
+            }
+
+            return new ContinueIntent(prompt, _options.ContinueMessage);
+        }
+
         private void Maintain(Snapshot snapshot, double now)
         {
             if (snapshot.Windows == null) return;
@@ -582,6 +971,59 @@ namespace GeminiApprove
                     }
                 }
             }
+
+            foreach (Scope k in _runningSince.Keys.Where(k => !open.Contains(k.Window)).ToList())
+                _runningSince.Remove(k);
+            foreach (Scope k in _lastRunDuration.Keys.Where(k => !open.Contains(k.Window) || now - _lastRunDuration[k].EndedAt > 180.0).ToList())
+                _lastRunDuration.Remove(k);
+            _pendingCompletionChecks.RemoveAll(s => !open.Contains(s.Window));
+
+            foreach (WindowView w in snapshot.Windows.Where(x => x.Scope != null))
+            {
+                if (w.Rows == null) continue;
+                foreach (RowView row in w.Rows)
+                {
+                    if (row.Id != null && row.Id.StartsWith("route:", StringComparison.Ordinal)) continue;
+                    var scope = new Scope(w.Id, row.Id);
+                    bool active = row.InProgress || (string.Equals(w.Selection, row.Id, StringComparison.Ordinal) && w.IsGenerating);
+                    if (string.Equals(w.Selection, row.Id, StringComparison.Ordinal))
+                    {
+                        _pendingCompletionChecks.RemoveAll(s => s == scope);
+                    }
+                    if (active)
+                    {
+                        if (!_runningSince.ContainsKey(scope)) _runningSince[scope] = now;
+                        _pendingCompletionChecks.RemoveAll(s => s == scope);
+                    }
+                    else
+                    {
+                        double startedAt;
+                        if (_runningSince.TryGetValue(scope, out startedAt))
+                        {
+                            _runningSince.Remove(scope);
+                            double elapsed = now - startedAt;
+                            if (elapsed >= 10.0)
+                            {
+                                _lastRunDuration[scope] = new RunDurationRecord { Duration = elapsed, EndedAt = now };
+                            }
+                            if (_options.AutoContinue && _options.CheckOnComplete &&
+                                elapsed >= EffectiveMinRunSeconds &&
+                                !string.Equals(w.Selection, row.Id, StringComparison.Ordinal) &&
+                                !row.Attention &&
+                                !_pendingCompletionChecks.Contains(scope))
+                            {
+                                _pendingCompletionChecks.Add(scope);
+                            }
+                        }
+                    }
+                }
+            }
+
+            foreach (Scope k in _continueAfter.Keys.Where(k => !open.Contains(k.Window) || now >= _continueAfter[k]).ToList())
+                _continueAfter.Remove(k);
+            foreach (Scope k in _consecutiveContinues.Keys.Where(k => !open.Contains(k.Window) || now - _consecutiveContinues[k].LastAt > ConsecutiveResetWindow).ToList())
+                _consecutiveContinues.Remove(k);
+
             if (_emptyVisits.Count > 32)
             {
                 foreach (Scope k in _emptyVisits.Keys.Where(k => !open.Contains(k.Window)).ToList())
@@ -619,6 +1061,38 @@ namespace GeminiApprove
                     }
                 }
             }
+
+            foreach (ContinuePrompt prompt in _suppressedContinues.Keys.ToList())
+            {
+                if (!open.Contains(prompt.Scope.Window))
+                {
+                    _suppressedContinues.Remove(prompt);
+                    continue;
+                }
+                WindowView w = snapshot.Window(prompt.Scope.Window);
+                if (w == null || w.Scope != prompt.Scope) continue;
+                bool present = w.ContinuePrompt == prompt;
+                Suppression sup = _suppressedContinues[prompt];
+                if (!sup.UntilGone)
+                {
+                    if (!present || now >= sup.RetryAt) _suppressedContinues.Remove(prompt);
+                }
+                else
+                {
+                    if (present)
+                    {
+                        sup.AbsentSince = null;
+                    }
+                    else if (sup.AbsentSince.HasValue && now - sup.AbsentSince.Value >= 0.30)
+                    {
+                        _suppressedContinues.Remove(prompt);
+                    }
+                    else if (!sup.AbsentSince.HasValue)
+                    {
+                        sup.AbsentSince = now;
+                    }
+                }
+            }
         }
 
         private bool SchedulePress(Approval approval, WindowView w, Trip trip, double now, Delay delay)
@@ -635,6 +1109,18 @@ namespace GeminiApprove
             };
             _state = StateKind.PressScheduled;
             return true;
+        }
+
+        private void ScheduleContinue(ContinueIntent intent, Trip trip, double now, Delay delay)
+        {
+            _continuePlan = new ContinuePlan
+            {
+                Intent = intent,
+                Trip = trip,
+                DiscoveredAt = now,
+                Due = now + Math.Max(RecheckGap, delay.SendContinue)
+            };
+            _state = StateKind.ContinueScheduled;
         }
 
         private Step Resume(Trip trip, double now, bool completed = false, string message = null)
@@ -670,6 +1156,8 @@ namespace GeminiApprove
             _state = StateKind.Idle;
             _pressPlan = null;
             _pressAttempt = null;
+            _continuePlan = null;
+            _continueAttempt = null;
             _trip = null;
             return new Step { Message = message, Rescan = true };
         }

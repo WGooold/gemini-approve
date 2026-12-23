@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Automation;
 
 namespace GeminiApprove
@@ -22,6 +23,30 @@ namespace GeminiApprove
             public int Bottom;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WinPoint
+        {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LASTINPUTINFO
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
+        private sealed class RowPatchState
+        {
+            public int Width;
+            public int Height;
+            public double RowTop;
+            public bool CursorHovered;
+            public byte[] Pixels;
+            public double MotionActiveUntil;
+        }
+
         [DllImport("user32.dll")]
         private static extern bool IsIconic(IntPtr hWnd);
 
@@ -32,12 +57,21 @@ namespace GeminiApprove
         private static extern bool GetWindowRect(IntPtr hWnd, out WinRect lpRect);
 
         [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out WinPoint lpPoint);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        [DllImport("user32.dll")]
         private static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+
+        private static readonly Stopwatch SpinnerClock = Stopwatch.StartNew();
 
         private readonly LabelPolicy _policy;
         private readonly int _maxDepth;
         private readonly Dictionary<int, AutomationElement> _elements = new Dictionary<int, AutomationElement>();
         private readonly Dictionary<int, InterpretedWindow> _lastWindows = new Dictionary<int, InterpretedWindow>();
+        private readonly Dictionary<string, RowPatchState> _rowPatchStates = new Dictionary<string, RowPatchState>(StringComparer.Ordinal);
         private readonly List<AutomationElement> _observedRoots = new List<AutomationElement>();
         private StructureChangedEventHandler _structureHandler;
         private Bitmap _captureBitmap;
@@ -54,6 +88,21 @@ namespace GeminiApprove
             _policy = policy;
             _maxDepth = maxDepth;
             ReadIssues = new HashSet<string>(StringComparer.Ordinal);
+        }
+
+        private static uint MillisecondsSinceLastPhysicalInput()
+        {
+            try
+            {
+                var lii = new LASTINPUTINFO();
+                lii.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+                if (GetLastInputInfo(ref lii))
+                {
+                    return unchecked((uint)Environment.TickCount - lii.dwTime);
+                }
+            }
+            catch { }
+            return uint.MaxValue;
         }
 
         public static HashSet<int> FindGeminiProcessIds()
@@ -210,10 +259,45 @@ namespace GeminiApprove
             public System.Windows.Rect Bounds;
         }
 
+        private static bool EvaluateComposerState(AutomationElement composerEl, int hwnd, out bool composerBlank)
+        {
+            composerBlank = false;
+            if (composerEl == null) return false;
+            try
+            {
+                var cur = composerEl.Current;
+                string cls = cur.ClassName ?? "";
+                if (cls.IndexOf("ql-editor", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    // Quill sets "ql-blank" if and only if the editor has zero text and zero inline chips.
+                    // Note: ValuePattern.Value on an empty ql-editor returns the placeholder ("接着提问\n").
+                    composerBlank = cls.IndexOf("ql-blank", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+                else
+                {
+                    string val = GetValue(composerEl);
+                    composerBlank = cls.IndexOf("ql-blank", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    string.IsNullOrEmpty((val ?? "").Trim());
+                }
+
+                if (!composerBlank) return false;
+
+                // Electron Gemini keeps default DOM focus inside ql-editor whenever a conversation is open.
+                // Only treat focus as active typing if physical keyboard/mouse input occurred in the last 2.5s.
+                bool windowForeground = GetForegroundWindow() == new IntPtr(hwnd);
+                bool activelyTyping = windowForeground && cur.HasKeyboardFocus && MillisecondsSinceLastPhysicalInput() < 2500;
+                return !activelyTyping;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         /// <summary>
         /// Fast, chat-length-independent UIA snapshot:
-        /// Queries Edits (composer), Hyperlinks (sidebar + offscreen PrintWindow badge check),
-        /// and Buttons (confirmation cards) without hitting a tree node budget.
+        /// Queries Edits (composer), Hyperlinks (sidebar + offscreen PrintWindow badge/spinner check),
+        /// Buttons (confirmation cards + send/stop controls), and O(1) trailing chat-history message.
         /// </summary>
         private InterpretedWindow InspectDocumentFast(AutomationElement doc, int hwnd)
         {
@@ -226,15 +310,15 @@ namespace GeminiApprove
             bool docIsConv;
             string docRouteKey = InterfaceModel.ExtractRouteKey(docUrl, out docIsConv);
 
-            // 1. Composer state (evaluated first so unseeded route:/app rows know if a draft is being typed)
+            // 1. Composer state
             bool composerEmpty = false;
             bool composerBlank = true;
+            AutomationElement composerEl = null;
+            int? composerKey = null;
             try
             {
-                bool windowForeground = GetForegroundWindow() == new IntPtr(hwnd);
                 AutomationElementCollection edits = doc.FindAll(TreeScope.Descendants,
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
-                AutomationElement composerEl = null;
                 for (int i = 0; i < edits.Count; i++)
                 {
                     try
@@ -252,12 +336,10 @@ namespace GeminiApprove
                 if (composerEl == null && edits.Count == 1) composerEl = edits[0];
                 if (composerEl != null)
                 {
-                    var cur = composerEl.Current;
-                    string cls = cur.ClassName ?? "";
-                    string val = GetValue(composerEl);
-                    composerBlank = cls.IndexOf("ql-blank", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                    string.IsNullOrEmpty((val ?? "").Trim());
-                    composerEmpty = composerBlank && !(windowForeground && cur.HasKeyboardFocus);
+                    int cKey = _nextKey++;
+                    _elements[cKey] = composerEl;
+                    composerKey = cKey;
+                    composerEmpty = EvaluateComposerState(composerEl, hwnd, out composerBlank);
                 }
             }
             catch { }
@@ -292,6 +374,7 @@ namespace GeminiApprove
                                         cls.IndexOf("mdc-list-item--activated", StringComparison.OrdinalIgnoreCase) >= 0;
 
                         bool uiaAttention = false;
+                        bool uiaInProgress = false;
                         System.Windows.Rect bounds = System.Windows.Rect.Empty;
                         if (isConversation)
                         {
@@ -306,6 +389,7 @@ namespace GeminiApprove
                             }
                             catch { }
                             uiaAttention = _policy.NeedsAttention(badgeTexts);
+                            uiaInProgress = _policy.IsInProgress(badgeTexts);
 
                             try { bounds = cur.BoundingRectangle; }
                             catch { bounds = System.Windows.Rect.Empty; }
@@ -324,6 +408,7 @@ namespace GeminiApprove
                             {
                                 Id = routeKey,
                                 Attention = uiaAttention,
+                                InProgress = uiaInProgress,
                                 Actionable = actionable
                             },
                             IsConversation = isConversation,
@@ -336,30 +421,49 @@ namespace GeminiApprove
             }
             catch (Exception ex) { ReadIssues.Add("links:" + ex.GetType().Name); }
 
-            // Deduplicate rows
             var uniqueScanned = scannedRows
                 .Where(r => rowIdCounts.ContainsKey(r.View.Id) && rowIdCounts[r.View.Id] == 1)
                 .ToList();
 
             // 2b. Windows Electron Gemini hides trailing status badges (<remy-goal-status-badge> / .soft-badge-dot)
-            // from UIA via aria-hidden="true". Inspect background PrintWindow pixels without stealing focus.
-            var badgeCandidates = uniqueScanned
-                .Where(r => r.IsConversation && !r.IsActive && r.View.Actionable && !r.View.Attention &&
+            // from UIA via aria-hidden="true". Inspect background PrintWindow pixels without stealing focus:
+            // - High-saturation accent dot -> Attention = true
+            // - Rotating monochrome progress_activity spinner (frame-to-frame pixel delta) -> InProgress = true
+            var pixelCandidates = uniqueScanned
+                .Where(r => r.IsConversation && r.View.Actionable &&
                             !r.Bounds.IsEmpty && !double.IsInfinity(r.Bounds.Left) &&
                             r.Bounds.Width > 0 && r.Bounds.Height > 0)
                 .ToList();
 
-            if (badgeCandidates.Count > 0)
+            if (pixelCandidates.Count > 0)
             {
                 WinRect winRect;
                 if (TryCaptureWindowBitmap(new IntPtr(hwnd), out winRect))
                 {
-                    for (int i = 0; i < badgeCandidates.Count; i++)
+                    WinPoint cursorPt;
+                    bool hasCursor = GetCursorPos(out cursorPt);
+                    double nowSec = SpinnerClock.Elapsed.TotalSeconds;
+
+                    for (int i = 0; i < pixelCandidates.Count; i++)
                     {
-                        ScannedRow sr = badgeCandidates[i];
-                        if (HasTrailingAttentionBadge(_captureBitmap, winRect, sr.Bounds))
+                        ScannedRow sr = pixelCandidates[i];
+                        bool hovered = hasCursor &&
+                                       cursorPt.X >= sr.Bounds.Left - 6 && cursorPt.X <= sr.Bounds.Right + 6 &&
+                                       cursorPt.Y >= sr.Bounds.Top - 6 && cursorPt.Y <= sr.Bounds.Bottom + 6;
+
+                        bool hasAttention;
+                        bool hasSpinner;
+                        string stateKey = hwnd.ToString() + ":" + sr.View.Id;
+                        AnalyzeTrailingRowPatch(_captureBitmap, winRect, sr.Bounds, stateKey, hovered, nowSec,
+                            out hasAttention, out hasSpinner);
+
+                        if (!sr.IsActive && hasAttention)
                         {
                             sr.View.Attention = true;
+                        }
+                        if (hasSpinner && !sr.View.Attention)
+                        {
+                            sr.View.InProgress = true;
                         }
                     }
                 }
@@ -369,11 +473,11 @@ namespace GeminiApprove
             var activeRows = uniqueScanned.Where(r => r.IsActive).ToList();
 
             string currentSelection = null;
+            ScannedRow activeScannedRow = null;
             if (activeRows.Count == 1)
             {
-                string activeId = activeRows[0].View.Id;
-                // Require URL and sidebar .is-active to agree when URL has a known route key,
-                // avoiding transient torn frames mid-navigation.
+                activeScannedRow = activeRows[0];
+                string activeId = activeScannedRow.View.Id;
                 if (string.IsNullOrEmpty(docRouteKey) || string.Equals(docRouteKey, activeId, StringComparison.Ordinal))
                 {
                     currentSelection = activeId;
@@ -391,9 +495,12 @@ namespace GeminiApprove
                 }
             }
 
-            // 3. Confirmation cards via Buttons
+            // 3. Confirmation cards + Send/Stop/Thinking buttons via single Buttons pass
             var cards = new List<CardView>();
             var bindings = new Dictionary<CardID, ApprovalBinding>();
+            int? stopButtonKey = null;
+            var sendButtonKeys = new List<int>();
+            bool activeThinkingHeader = false;
 
             if (!string.IsNullOrEmpty(currentSelection))
             {
@@ -414,18 +521,32 @@ namespace GeminiApprove
                             string cls = cur.ClassName ?? "";
                             if (string.Equals(cls, "WinCaptionButton", StringComparison.Ordinal)) continue;
 
-                            string label = LabelPolicy.NormalizeLabel(cur.Name);
-                            if (string.IsNullOrEmpty(label)) continue;
+                            string rawName = cur.Name ?? "";
+                            string aid = cur.AutomationId ?? "";
+                            string[] btnTexts = string.IsNullOrEmpty(rawName) ? new string[0] : new[] { rawName };
 
-                            bool isReject = _policy.IsRejectLabel(label);
-                            bool isAllow = !isReject && _policy.Allow.Contains(label);
-                            if (!isReject && !isAllow) continue;
+                            bool isStopCandidate = cur.IsEnabled && !cur.IsOffscreen &&
+                                                   _policy.AutoContinue.IsStopButton(aid, cls, btnTexts);
+                            bool isSendCandidate = !isStopCandidate && cur.IsEnabled && !cur.IsOffscreen &&
+                                                   _policy.AutoContinue.IsSendButton(aid, cls, btnTexts);
+                            bool isThinkingCandidate = cur.IsEnabled &&
+                                                       cls.IndexOf("thinking-header", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                                                       (rawName.StartsWith("正在深入思考", StringComparison.Ordinal) ||
+                                                        rawName.StartsWith("正在思考", StringComparison.Ordinal) ||
+                                                        rawName.StartsWith("Thinking", StringComparison.OrdinalIgnoreCase));
 
-                            // Walk up to find card container (e.g. gem-banner-container) and reject sidebar/dialog
+                            string label = LabelPolicy.NormalizeLabel(rawName);
+                            bool isReject = !string.IsNullOrEmpty(label) && _policy.IsRejectLabel(label);
+                            bool isAllow = !string.IsNullOrEmpty(label) && !isReject && _policy.Allow.Contains(label);
+
+                            if (!isStopCandidate && !isSendCandidate && !isThinkingCandidate && !isReject && !isAllow)
+                                continue;
+
+                            // Walk ancestors to detect real sidebar container and card banner containers
                             var ancestors = new List<AncestorInfo>();
                             bool inSidebar = false;
                             AutomationElement anc = walker.GetParent(btn);
-                            for (int lvl = 0; anc != null && lvl < 8; lvl++)
+                            for (int lvl = 0; anc != null && lvl < 14; lvl++)
                             {
                                 string act = "";
                                 string acls = "";
@@ -436,56 +557,77 @@ namespace GeminiApprove
                                     if (act.StartsWith("ControlType.", StringComparison.Ordinal))
                                         act = act.Substring("ControlType.".Length);
                                     acls = anc.Current.ClassName ?? "";
-                                    rid = anc.GetRuntimeId();
+                                    if (lvl < 8) rid = anc.GetRuntimeId();
                                 }
                                 catch { break; }
 
                                 if (act == "Document" || act == "Window") break;
-                                if (acls.IndexOf("side-nav", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                    acls.IndexOf("sidenav", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                    acls.IndexOf("mat-drawer", StringComparison.OrdinalIgnoreCase) >= 0)
+                                if (act == "Navigation" || InterfaceModel.IsSidebarClassName(acls))
                                 {
                                     inSidebar = true;
                                     break;
                                 }
 
-                                string ridKey = rid != null ? string.Join(".", rid) : ("obj:" + anc.GetHashCode());
-                                ancestors.Add(new AncestorInfo
+                                if (lvl < 8)
                                 {
-                                    RuntimeKey = ridKey,
-                                    Element = anc,
-                                    ClassName = acls,
-                                    IsBanner = acls.IndexOf("gem-banner-container", StringComparison.OrdinalIgnoreCase) >= 0
-                                });
+                                    string ridKey = rid != null ? string.Join(".", rid) : ("obj:" + anc.GetHashCode());
+                                    ancestors.Add(new AncestorInfo
+                                    {
+                                        RuntimeKey = ridKey,
+                                        Element = anc,
+                                        ClassName = acls,
+                                        IsBanner = acls.IndexOf("gem-banner-container", StringComparison.OrdinalIgnoreCase) >= 0
+                                    });
+                                }
 
                                 try { anc = walker.GetParent(anc); }
                                 catch { break; }
                             }
 
-                            if (inSidebar || ancestors.Count == 0) continue;
+                            if (inSidebar) continue;
 
-                            int key = _nextKey++;
-                            _elements[key] = btn;
-                            bool actionable = !isReject && cur.IsEnabled &&
-                                              _policy.ApprovalLabel(cur.Name, null) != null;
-
-                            matchedButtons.Add(new ButtonHit
+                            if (isThinkingCandidate)
                             {
-                                Key = key,
-                                Element = btn,
-                                Label = label,
-                                IsReject = isReject,
-                                Actionable = actionable,
-                                Enabled = cur.IsEnabled,
-                                Ancestors = ancestors
-                            });
+                                activeThinkingHeader = true;
+                            }
+
+                            if (isStopCandidate && !stopButtonKey.HasValue)
+                            {
+                                int sKey = _nextKey++;
+                                _elements[sKey] = btn;
+                                stopButtonKey = sKey;
+                            }
+                            else if (isSendCandidate)
+                            {
+                                int sndKey = _nextKey++;
+                                _elements[sndKey] = btn;
+                                sendButtonKeys.Add(sndKey);
+                            }
+
+                            if ((isReject || isAllow) && ancestors.Count > 0)
+                            {
+                                int key = _nextKey++;
+                                _elements[key] = btn;
+                                bool actionable = !isReject && cur.IsEnabled &&
+                                                  _policy.ApprovalLabel(rawName, null) != null;
+
+                                matchedButtons.Add(new ButtonHit
+                                {
+                                    Key = key,
+                                    Element = btn,
+                                    Label = label,
+                                    IsReject = isReject,
+                                    Actionable = actionable,
+                                    Enabled = cur.IsEnabled,
+                                    Ancestors = ancestors
+                                });
+                            }
                         }
                         catch { }
                     }
                 }
                 catch (Exception ex) { ReadIssues.Add("btns:" + ex.GetType().Name); }
 
-                // Group buttons by shared ancestor container (preferring gem-banner-container / smallest cluster)
                 var byContainer = new Dictionary<string, List<ButtonHit>>(StringComparer.Ordinal);
                 var containerElems = new Dictionary<string, AncestorInfo>(StringComparer.Ordinal);
 
@@ -518,7 +660,6 @@ namespace GeminiApprove
                     if (!hasAllow || !hasReject) continue;
                     if (cluster.Any(x => claimed.Contains(x.Key))) continue;
 
-                    // Only treat as an active card if at least one button in the cluster is enabled
                     if (!cluster.Any(x => x.Enabled))
                     {
                         foreach (ButtonHit x in cluster) claimed.Add(x.Key);
@@ -572,6 +713,46 @@ namespace GeminiApprove
                 }
             }
 
+            bool isGenerating = stopButtonKey.HasValue ||
+                                activeThinkingHeader ||
+                                (activeScannedRow != null && activeScannedRow.View.InProgress);
+            int? sendButtonKey = sendButtonKeys.Count == 1 ? (int?)sendButtonKeys[0] : null;
+
+            // 4. Step-limit auto-continue prompt check on newest assistant turn (O(1) backward walk)
+            ContinuePrompt continuePrompt = null;
+            int? continueAnchorKey = null;
+
+            if (_policy.AutoContinue.Enabled &&
+                !string.IsNullOrEmpty(currentSelection) &&
+                !currentSelection.StartsWith("route:", StringComparison.Ordinal) &&
+                !isGenerating &&
+                cards.Count == 0 &&
+                composerEl != null)
+            {
+                try
+                {
+                    AutomationElement chatHistory = FindChatHistoryContainer(walker, doc, composerEl);
+                    if (chatHistory != null)
+                    {
+                        AutomationElement anchorEl;
+                        List<string> latestLines = ExtractLatestAssistantMarkdownLines(walker, chatHistory, out anchorEl);
+                        if (latestLines != null && latestLines.Count > 0 && anchorEl != null &&
+                            _policy.AutoContinue.MatchesContinuePrompt(latestLines))
+                        {
+                            var scope = new Scope(hwnd, currentSelection);
+                            continuePrompt = new ContinuePrompt(scope, latestLines);
+                            int aKey = _nextKey++;
+                            _elements[aKey] = anchorEl;
+                            continueAnchorKey = aKey;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ReadIssues.Add("hist:" + ex.GetType().Name);
+                }
+            }
+
             return new InterpretedWindow
             {
                 View = new WindowView
@@ -581,11 +762,256 @@ namespace GeminiApprove
                     Complete = ReadIssues.Count == 0,
                     ComposerEmpty = composerEmpty,
                     Rows = uniqueRows,
-                    Cards = cards
+                    Cards = cards,
+                    IsGenerating = isGenerating,
+                    ContinuePrompt = continuePrompt
                 },
+                ComposerKey = composerKey,
+                SendButtonKey = sendButtonKey,
+                StopButtonKey = stopButtonKey,
+                ContinueAnchorKey = continueAnchorKey,
                 RowKeys = rowKeys,
                 ApprovalKeys = bindings
             };
+        }
+
+        private static AutomationElement FindChatHistoryContainer(TreeWalker walker, AutomationElement doc, AutomationElement composerEl)
+        {
+            // Fast path: walk 1..7 parents up from composer (ql-editor -> ... -> chat-container) and inspect direct children
+            AutomationElement anc = composerEl;
+            for (int up = 0; up < 7 && anc != null; up++)
+            {
+                try { anc = walker.GetParent(anc); }
+                catch { anc = null; }
+                if (anc == null) break;
+
+                AutomationElement child = null;
+                try { child = walker.GetFirstChild(anc); }
+                catch { child = null; }
+
+                int guard = 0;
+                while (child != null && guard < 24)
+                {
+                    guard++;
+                    try
+                    {
+                        string cls = child.Current.ClassName ?? "";
+                        if (cls.IndexOf("chat-history", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                            cls.IndexOf("chatHistoryImmersive", StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            return child;
+                        }
+                    }
+                    catch { }
+                    try { child = walker.GetNextSibling(child); }
+                    catch { break; }
+                }
+            }
+
+            // Fallback bounded top-down search
+            return FindChatHistoryRecursive(walker, doc, 0, 7);
+        }
+
+        private static AutomationElement FindChatHistoryRecursive(TreeWalker walker, AutomationElement el, int depth, int maxDepth)
+        {
+            if (el == null || depth > maxDepth) return null;
+            try
+            {
+                string cls = el.Current.ClassName ?? "";
+                if (InterfaceModel.IsSidebarClassName(cls)) return null;
+                if (cls.IndexOf("chat-history", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    cls.IndexOf("chatHistoryImmersive", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    return el;
+                }
+            }
+            catch { return null; }
+
+            AutomationElement child = null;
+            try { child = walker.GetFirstChild(el); }
+            catch { return null; }
+
+            int guard = 0;
+            while (child != null && guard < 25)
+            {
+                guard++;
+                AutomationElement found = FindChatHistoryRecursive(walker, child, depth + 1, maxDepth);
+                if (found != null) return found;
+                try { child = walker.GetNextSibling(child); }
+                catch { break; }
+            }
+            return null;
+        }
+
+        private static List<string> ExtractLatestAssistantMarkdownLines(TreeWalker walker, AutomationElement chatHistory, out AutomationElement anchorEl)
+        {
+            anchorEl = null;
+            AutomationElement cur = null;
+            try { cur = walker.GetLastChild(chatHistory); }
+            catch { return null; }
+
+            int guard = 0;
+            while (cur != null && guard < 24)
+            {
+                guard++;
+                string cls = "";
+                try { cls = cur.Current.ClassName ?? ""; }
+                catch { cls = ""; }
+
+                if (!InterfaceModel.IsVisuallyHiddenClassName(cls))
+                {
+                    AutomationElement mdEl = FindAssistantMarkdownElement(walker, cur, 0, 6);
+                    if (mdEl != null)
+                    {
+                        List<string> lines = ExtractLiveMarkdownLines(walker, mdEl);
+                        anchorEl = mdEl;
+                        return lines;
+                    }
+
+                    if (ContainsResponseContainerElement(walker, cur, 0, 4) ||
+                        ContainsUserQueryElement(walker, cur, 0, 4))
+                    {
+                        // Newest turn is either an empty response container or a user query without an assistant reply
+                        return null;
+                    }
+                }
+
+                try { cur = walker.GetPreviousSibling(cur); }
+                catch { break; }
+            }
+            return null;
+        }
+
+        private static AutomationElement FindAssistantMarkdownElement(TreeWalker walker, AutomationElement el, int depth, int maxDepth)
+        {
+            if (el == null || depth > maxDepth) return null;
+            try
+            {
+                var cur = el.Current;
+                string cls = cur.ClassName ?? "";
+                string aid = cur.AutomationId ?? "";
+                if (InterfaceModel.IsThinkingClassName(cls) || InterfaceModel.IsVisuallyHiddenClassName(cls))
+                    return null;
+                if (InterfaceModel.IsAssistantMarkdownNode(aid, cls))
+                    return el;
+            }
+            catch { return null; }
+
+            AutomationElement child = null;
+            try { child = walker.GetFirstChild(el); }
+            catch { return null; }
+
+            int guard = 0;
+            while (child != null && guard < 32)
+            {
+                guard++;
+                AutomationElement found = FindAssistantMarkdownElement(walker, child, depth + 1, maxDepth);
+                if (found != null) return found;
+                try { child = walker.GetNextSibling(child); }
+                catch { break; }
+            }
+            return null;
+        }
+
+        private static bool ContainsResponseContainerElement(TreeWalker walker, AutomationElement el, int depth, int maxDepth)
+        {
+            if (el == null || depth > maxDepth) return false;
+            try
+            {
+                if (InterfaceModel.IsResponseContainerNode(el.Current.ClassName ?? "")) return true;
+            }
+            catch { return false; }
+
+            AutomationElement child = null;
+            try { child = walker.GetFirstChild(el); }
+            catch { return false; }
+
+            int guard = 0;
+            while (child != null && guard < 24)
+            {
+                guard++;
+                if (ContainsResponseContainerElement(walker, child, depth + 1, maxDepth)) return true;
+                try { child = walker.GetNextSibling(child); }
+                catch { break; }
+            }
+            return false;
+        }
+
+        private static bool ContainsUserQueryElement(TreeWalker walker, AutomationElement el, int depth, int maxDepth)
+        {
+            if (el == null || depth > maxDepth) return false;
+            try
+            {
+                var cur = el.Current;
+                if (InterfaceModel.IsUserQueryNode(cur.AutomationId ?? "", cur.ClassName ?? "")) return true;
+            }
+            catch { return false; }
+
+            AutomationElement child = null;
+            try { child = walker.GetFirstChild(el); }
+            catch { return false; }
+
+            int guard = 0;
+            while (child != null && guard < 24)
+            {
+                guard++;
+                if (ContainsUserQueryElement(walker, child, depth + 1, maxDepth)) return true;
+                try { child = walker.GetNextSibling(child); }
+                catch { break; }
+            }
+            return false;
+        }
+
+        private static List<string> ExtractLiveMarkdownLines(TreeWalker walker, AutomationElement root)
+        {
+            var parts = new List<string>();
+            int size = 0;
+
+            Action<AutomationElement, int> walk = null;
+            walk = (el, depth) =>
+            {
+                if (el == null || depth > 18 || size > 32768) return;
+                try
+                {
+                    var cur = el.Current;
+                    string cls = cur.ClassName ?? "";
+                    if (InterfaceModel.IsSidebarClassName(cls) ||
+                        InterfaceModel.IsThinkingClassName(cls) ||
+                        InterfaceModel.IsVisuallyHiddenClassName(cls))
+                    {
+                        return;
+                    }
+                    ControlType ct = cur.ControlType;
+                    if (ct == ControlType.Button) return;
+
+                    if (ct == ControlType.Text || ct == ControlType.Header)
+                    {
+                        string t = (cur.Name ?? "").Trim();
+                        if (t.Length > 0)
+                        {
+                            parts.Add(t);
+                            size += t.Length * 2;
+                        }
+                    }
+                }
+                catch { return; }
+
+                AutomationElement child = null;
+                try { child = walker.GetFirstChild(el); }
+                catch { return; }
+
+                int guard = 0;
+                while (child != null && guard < 200 && size <= 32768)
+                {
+                    guard++;
+                    walk(child, depth + 1);
+                    try { child = walker.GetNextSibling(child); }
+                    catch { break; }
+                }
+            };
+
+            walk(root, 0);
+            return parts;
         }
 
         private bool TryCaptureWindowBitmap(IntPtr hwnd, out WinRect winRect)
@@ -640,7 +1066,6 @@ namespace GeminiApprove
                     return false;
                 }
 
-                // Sanity-check that DWM actually rendered non-zero pixels (not screen-locked blank surface)
                 Color p1 = _captureBitmap.GetPixel(Math.Min(40, w - 1), Math.Min(100, h - 1));
                 Color p2 = _captureBitmap.GetPixel(Math.Min(160, w - 1), Math.Min(200, h - 1));
                 Color p3 = _captureBitmap.GetPixel(Math.Min(300, w - 1), Math.Min(300, h - 1));
@@ -659,20 +1084,30 @@ namespace GeminiApprove
             }
         }
 
-        private bool HasTrailingAttentionBadge(Bitmap bmp, WinRect winRect, System.Windows.Rect rowBounds)
+        private void AnalyzeTrailingRowPatch(
+            Bitmap bmp,
+            WinRect winRect,
+            System.Windows.Rect rowBounds,
+            string stateKey,
+            bool cursorHovered,
+            double nowSec,
+            out bool hasAttention,
+            out bool hasInProgress)
         {
-            if (bmp == null) return false;
+            hasAttention = false;
+            hasInProgress = false;
+            if (bmp == null) return;
 
             int rx = (int)Math.Round(rowBounds.Left - winRect.Left);
             int ry = (int)Math.Round(rowBounds.Top - winRect.Top);
             int rw = (int)Math.Round(rowBounds.Width);
             int rh = (int)Math.Round(rowBounds.Height);
 
-            if (rw < 100 || rh < 18 || rh > 140) return false;
-            if (rx < 0 || ry < 0 || rx + rw > bmp.Width || ry + rh > bmp.Height) return false;
+            if (rw < 100 || rh < 18 || rh > 140) return;
+            if (rx < 0 || ry < 0 || rx + rw > bmp.Width || ry + rh > bmp.Height) return;
 
             int padRight = Math.Max(4, (int)Math.Round(rh * 0.14));
-            int spanW = Math.Max(28, (int)Math.Round(rh * 1.15));
+            int spanW = Math.Max(28, (int)Math.Round(rh * 1.05));
             int xEnd = Math.Min(bmp.Width, rx + rw - padRight);
             int xStart = Math.Max(Math.Max(0, rx), xEnd - spanW);
 
@@ -682,7 +1117,7 @@ namespace GeminiApprove
 
             int patchW = xEnd - xStart;
             int patchH = yEnd - yStart;
-            if (patchW < 12 || patchH < 12) return false;
+            if (patchW < 12 || patchH < 12) return;
 
             BitmapData bd = null;
             int stride;
@@ -700,7 +1135,7 @@ namespace GeminiApprove
             }
             catch
             {
-                return false;
+                return;
             }
             finally
             {
@@ -711,7 +1146,6 @@ namespace GeminiApprove
                 }
             }
 
-            // Sample 5 points along the top interior strip of the row (localY = 0) to determine median row background
             int[] rs = new int[5];
             int[] gs = new int[5];
             int[] bs = new int[5];
@@ -733,10 +1167,35 @@ namespace GeminiApprove
             int scanY0 = Math.Max(1, (int)(patchH * 0.12));
             int scanY1 = Math.Min(patchH - 1, (int)Math.Ceiling(patchH * 0.88));
             int accentPixels = 0;
+            int monoPixels = 0;
 
-            for (int y = scanY0; y <= scanY1; y++)
+            int packedLen = patchW * patchH * 3;
+            RowPatchState prev;
+            if (!_rowPatchStates.TryGetValue(stateKey, out prev))
+            {
+                prev = new RowPatchState();
+                if (_rowPatchStates.Count > 128) _rowPatchStates.Clear();
+                _rowPatchStates[stateKey] = prev;
+            }
+
+            bool canDiff = prev.Pixels != null &&
+                           prev.Pixels.Length == packedLen &&
+                           prev.Width == patchW &&
+                           prev.Height == patchH &&
+                           Math.Abs(prev.RowTop - rowBounds.Top) <= 2.0 &&
+                           !cursorHovered &&
+                           !prev.CursorHovered;
+
+            int changedPixels = 0;
+            byte[] nextPixels = (prev.Pixels != null && prev.Pixels.Length == packedLen)
+                ? prev.Pixels
+                : new byte[packedLen];
+
+            int dst = 0;
+            for (int y = 0; y < patchH; y++)
             {
                 int rowOff = y * stride;
+                bool inScanBand = y >= scanY0 && y <= scanY1;
                 for (int x = 0; x < patchW; x++)
                 {
                     int off = rowOff + x * 4;
@@ -744,22 +1203,57 @@ namespace GeminiApprove
                     int g = _patchBuffer[off + 1];
                     int r = _patchBuffer[off + 2];
 
-                    int diff = Math.Abs(r - bgR) + Math.Abs(g - bgG) + Math.Abs(b - bgB);
-                    if (diff < 55) continue;
-
-                    int maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
-                    int minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
-                    if ((maxC - minC) >= 65)
+                    if (inScanBand)
                     {
-                        accentPixels++;
+                        if (canDiff)
+                        {
+                            int dr = Math.Abs(r - nextPixels[dst]) +
+                                     Math.Abs(g - nextPixels[dst + 1]) +
+                                     Math.Abs(b - nextPixels[dst + 2]);
+                            if (dr >= 25) changedPixels++;
+                        }
+
+                        int diff = Math.Abs(r - bgR) + Math.Abs(g - bgG) + Math.Abs(b - bgB);
+                        if (diff >= 55)
+                        {
+                            int maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                            int minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                            if ((maxC - minC) >= 65) accentPixels++;
+                            else monoPixels++;
+                        }
                     }
+
+                    nextPixels[dst] = (byte)r;
+                    nextPixels[dst + 1] = (byte)g;
+                    nextPixels[dst + 2] = (byte)b;
+                    dst += 3;
                 }
             }
 
-            // Scale minimum badge pixel area with DPI row height:
-            // rh=32 (100%) -> 15 px; rh=40 (125%) -> 24 px; rh=48 (150%) -> 35 px (actual 12x12 dot = 120 px)
+            prev.Width = patchW;
+            prev.Height = patchH;
+            prev.RowTop = rowBounds.Top;
+            prev.CursorHovered = cursorHovered;
+            prev.Pixels = nextPixels;
+
             int minAccentPixels = Math.Max(10, (int)Math.Round(rh * rh * 0.015));
-            return accentPixels >= minAccentPixels;
+            int minMonoPixels = Math.Max(12, (int)Math.Round(rh * rh * 0.015));
+            int minChangedPixels = Math.Max(10, (int)Math.Round(rh * rh * 0.008));
+
+            hasAttention = accentPixels >= minAccentPixels;
+
+            if (!hasAttention && monoPixels >= minMonoPixels)
+            {
+                if (canDiff && changedPixels >= minChangedPixels)
+                {
+                    prev.MotionActiveUntil = nowSec + 6.5;
+                }
+                hasInProgress = nowSec <= prev.MotionActiveUntil;
+            }
+            else
+            {
+                prev.MotionActiveUntil = 0;
+            }
         }
 
         private sealed class AncestorInfo
@@ -950,6 +1444,233 @@ namespace GeminiApprove
             }
         }
 
+        public DispatchFailure? SendContinue(ContinueIntent intent)
+        {
+            if (intent == null || intent.Prompt == null || intent.Prompt.Scope == null)
+                return DispatchFailure.Stale;
+
+            int hwnd = intent.Prompt.Scope.Window;
+            InterpretedWindow iw;
+            if (!_lastWindows.TryGetValue(hwnd, out iw))
+                return DispatchFailure.Stale;
+
+            if (iw.View.Scope != intent.Prompt.Scope ||
+                iw.View.Cards.Count > 0 ||
+                iw.View.IsGenerating ||
+                iw.StopButtonKey.HasValue ||
+                !iw.ComposerKey.HasValue ||
+                !iw.ContinueAnchorKey.HasValue)
+            {
+                return DispatchFailure.Stale;
+            }
+
+            AutomationElement composer;
+            if (!_elements.TryGetValue(iw.ComposerKey.Value, out composer) || composer == null)
+                return DispatchFailure.Stale;
+
+            AutomationElement anchor;
+            if (!_elements.TryGetValue(iw.ContinueAnchorKey.Value, out anchor) || anchor == null)
+                return DispatchFailure.Stale;
+
+            TreeWalker walker = TreeWalker.ControlViewWalker;
+            try
+            {
+                // 1. Re-verify active conversation route on the enclosing Web Document
+                if (!LiveDocumentMatchesScope(walker, composer, intent.Prompt.Scope.Conversation))
+                    return DispatchFailure.Stale;
+
+                // 2. Re-verify composer is still enabled, empty (ql-blank), and user is not typing
+                if (!composer.Current.IsEnabled) return DispatchFailure.Stale;
+                bool blank;
+                if (!EvaluateComposerState(composer, hwnd, out blank) || !blank)
+                    return DispatchFailure.Stale;
+
+                // 3. Re-verify no stop button is active in the composer area
+                if (HasLiveStopButtonNearComposer(walker, composer))
+                    return DispatchFailure.Stale;
+
+                // 4. Re-read the step-limit message anchor to verify it hasn't changed
+                List<string> liveLines = ExtractLiveMarkdownLines(walker, anchor);
+                if (liveLines == null || liveLines.Count == 0 || !_policy.AutoContinue.MatchesContinuePrompt(liveLines))
+                    return DispatchFailure.Stale;
+
+                // 5. Set continue message via ValuePattern (zero focus stealing, zero clipboard pollution)
+                object patObj;
+                if (!composer.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
+                    return DispatchFailure.Rejected;
+                var vp = patObj as ValuePattern;
+                if (vp == null) return DispatchFailure.Rejected;
+
+                vp.SetValue(intent.Message);
+
+                // 6. Wait for Angular/Quill to bind text and enable the Send button (poll up to 450ms)
+                AutomationElement sendBtn = null;
+                Stopwatch waitSw = Stopwatch.StartNew();
+                Thread.Sleep(150);
+
+                while (waitSw.ElapsedMilliseconds <= 480)
+                {
+                    if (!LiveDocumentMatchesScope(walker, composer, intent.Prompt.Scope.Conversation))
+                    {
+                        try { vp.SetValue(""); } catch { }
+                        return DispatchFailure.Stale;
+                    }
+
+                    sendBtn = FindEnabledSendButtonNearComposer(walker, composer, iw);
+                    if (sendBtn != null) break;
+                    Thread.Sleep(60);
+                }
+
+                if (sendBtn == null)
+                {
+                    try { vp.SetValue(""); } catch { }
+                    return DispatchFailure.Rejected;
+                }
+
+                DispatchFailure? invResult = InvokeElement(sendBtn);
+                if (invResult.HasValue)
+                {
+                    try { vp.SetValue(""); } catch { }
+                    return invResult;
+                }
+
+                return null;
+            }
+            catch (ElementNotAvailableException)
+            {
+                return DispatchFailure.Stale;
+            }
+            catch
+            {
+                return DispatchFailure.Rejected;
+            }
+        }
+
+        private static bool LiveDocumentMatchesScope(TreeWalker walker, AutomationElement startEl, string expectedConversation)
+        {
+            if (string.IsNullOrEmpty(expectedConversation)) return false;
+            if (expectedConversation.StartsWith("doc:", StringComparison.Ordinal)) return true;
+
+            AutomationElement cur = startEl;
+            for (int i = 0; i < 16 && cur != null; i++)
+            {
+                try
+                {
+                    if (cur.Current.ControlType == ControlType.Document)
+                    {
+                        string url = GetValue(cur) ?? "";
+                        bool isConv;
+                        string key = InterfaceModel.ExtractRouteKey(url, out isConv);
+                        return string.Equals(key, expectedConversation, StringComparison.Ordinal);
+                    }
+                    cur = walker.GetParent(cur);
+                }
+                catch { return false; }
+            }
+            return false;
+        }
+
+        private bool HasLiveStopButtonNearComposer(TreeWalker walker, AutomationElement composer)
+        {
+            AutomationElement container = FindComposerContainer(walker, composer);
+            if (container == null) return false;
+            try
+            {
+                AutomationElementCollection btns = container.FindAll(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                for (int i = 0; i < btns.Count; i++)
+                {
+                    try
+                    {
+                        var cur = btns[i].Current;
+                        if (!cur.IsEnabled || cur.IsOffscreen) continue;
+                        string nm = cur.Name ?? "";
+                        if (_policy.AutoContinue.IsStopButton(cur.AutomationId ?? "", cur.ClassName ?? "", new[] { nm }))
+                            return true;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private AutomationElement FindEnabledSendButtonNearComposer(TreeWalker walker, AutomationElement composer, InterpretedWindow iw)
+        {
+            if (iw != null && iw.SendButtonKey.HasValue)
+            {
+                AutomationElement cached;
+                if (_elements.TryGetValue(iw.SendButtonKey.Value, out cached) && cached != null)
+                {
+                    try
+                    {
+                        var cur = cached.Current;
+                        string nm = cur.Name ?? "";
+                        if (cur.IsEnabled && !cur.IsOffscreen &&
+                            !_policy.AutoContinue.IsStopButton(cur.AutomationId ?? "", cur.ClassName ?? "", new[] { nm }) &&
+                            _policy.AutoContinue.IsSendButton(cur.AutomationId ?? "", cur.ClassName ?? "", new[] { nm }))
+                        {
+                            return cached;
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            AutomationElement container = FindComposerContainer(walker, composer);
+            if (container == null) return null;
+
+            try
+            {
+                AutomationElementCollection btns = container.FindAll(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                for (int i = 0; i < btns.Count; i++)
+                {
+                    try
+                    {
+                        var cur = btns[i].Current;
+                        if (!cur.IsEnabled || cur.IsOffscreen) continue;
+                        string nm = cur.Name ?? "";
+                        string aid = cur.AutomationId ?? "";
+                        string cls = cur.ClassName ?? "";
+                        if (!_policy.AutoContinue.IsStopButton(aid, cls, new[] { nm }) &&
+                            _policy.AutoContinue.IsSendButton(aid, cls, new[] { nm }))
+                        {
+                            return btns[i];
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static AutomationElement FindComposerContainer(TreeWalker walker, AutomationElement composer)
+        {
+            AutomationElement cur = composer;
+            AutomationElement best = null;
+            for (int i = 0; i < 5 && cur != null; i++)
+            {
+                try { cur = walker.GetParent(cur); }
+                catch { break; }
+                if (cur == null) break;
+                best = cur;
+                try
+                {
+                    string cls = cur.Current.ClassName ?? "";
+                    if (cls.IndexOf("text-input-field", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        cls.IndexOf("text-input-field_", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        cls.IndexOf("text-input-field-", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        return cur;
+                    }
+                }
+                catch { }
+            }
+            return best;
+        }
+
         private static DispatchFailure? InvokeElement(AutomationElement el)
         {
             object invObj;
@@ -1010,13 +1731,15 @@ namespace GeminiApprove
                 write("  selection=" + (iw.View.Selection ?? "<none>") +
                       " complete=" + iw.View.Complete +
                       " composerEmpty=" + iw.View.ComposerEmpty +
+                      " generating=" + iw.View.IsGenerating +
                       " rows=" + iw.View.Rows.Count +
                       " cards=" + iw.View.Cards.Count +
+                      " continue=" + (iw.View.ContinuePrompt != null) +
                       (ReadIssues.Count > 0 ? " issues=" + string.Join(",", ReadIssues.OrderBy(x => x)) : ""));
 
                 foreach (RowView r in iw.View.Rows)
                 {
-                    write("  [ROW] id=" + r.Id + " attention=" + r.Attention + " actionable=" + r.Actionable);
+                    write("  [ROW] id=" + r.Id + " attention=" + r.Attention + " inProgress=" + r.InProgress + " actionable=" + r.Actionable);
                 }
                 foreach (CardView c in iw.View.Cards)
                 {
@@ -1024,8 +1747,13 @@ namespace GeminiApprove
                     if (bodyPreview.Length > 120) bodyPreview = bodyPreview.Substring(0, 120) + "...";
                     write("  [CARD] approval=" + (c.Approval != null ? c.Approval.Label : "<none>") + " body=\"" + bodyPreview + "\"");
                 }
+                if (iw.View.ContinuePrompt != null)
+                {
+                    string contPreview = string.Join(" ", iw.View.ContinuePrompt.Body.Skip(Math.Max(0, iw.View.ContinuePrompt.Body.Count - 6)));
+                    if (contPreview.Length > 140) contPreview = contPreview.Substring(contPreview.Length - 140);
+                    write("  [CONTINUE] msg=\"" + _policy.AutoContinue.Message + "\" tail=\"" + contPreview + "\"");
+                }
 
-                // Dump matching buttons/links
                 try
                 {
                     var cond = all
@@ -1065,6 +1793,7 @@ namespace GeminiApprove
         public void Dispose()
         {
             StopObserving();
+            _rowPatchStates.Clear();
             if (_captureBitmap != null)
             {
                 try { _captureBitmap.Dispose(); }

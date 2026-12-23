@@ -1,9 +1,218 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
 
 namespace GeminiApprove
 {
+    public sealed class AutoContinuePolicy
+    {
+        public bool Enabled = false;
+        public string Message = "继续";
+
+        public List<string> MatchPhrases = new List<string>
+        {
+            "步骤上限", "步数上限", "步骤限制", "步数限制",
+            "单轮步骤", "单轮步数", "单轮工具步数", "单轮工具调用步数",
+            "工具调用步数上限", "调用步数上限", "单步上限",
+            "操作次数上限", "调用次数上限", "轮次上限",
+            "步骤过多", "步数过多",
+            "步数即将触顶", "步骤即将触顶", "步数触顶", "步骤触顶",
+            "步数已达", "步骤已达", "达到最大步数", "达到最大步骤",
+            "回复“继续”", "回复「继续」", "回复 \"继续\"", "回复'继续'", "回复继续",
+            "回一句“继续”", "回一句「继续」", "回一句 \"继续\"", "回一句'继续'", "回一句继续",
+            "发送“继续”", "发送「继续」", "发送 \"继续\"", "发送'继续'", "发送继续",
+            "输入“继续”", "输入「继续」", "输入 \"继续\"", "输入'继续'", "输入继续",
+            "step limit", "maximum number of steps", "max steps", "too many steps",
+            "turn limit", "iteration limit",
+            "reply \"continue\"", "reply 'continue'",
+            "say \"continue\"", "say 'continue'",
+            "type \"continue\"", "type 'continue'",
+            "send \"continue\"", "send 'continue'"
+        };
+
+        public List<string> SendButtonLabels = new List<string>
+        {
+            "发送", "发送消息", "提交", "Send", "Send message", "Submit"
+        };
+
+        public List<string> StopButtonLabels = new List<string>
+        {
+            "停止回答", "停止生成", "Stop response", "Stop generating"
+        };
+
+        // Matches prompts like: 请回复 `@Orbis Workstation 继续` / 直接回一句「继续」 / reply `@Host continue`
+        // Note: excludes bracketed placeholders like [@MCP] used in documentation.
+        private static readonly Regex ExplicitReplyContinueRegex = new Regex(
+            @"(?:请|直接|只需)(?:再)?(?:回复|回一句|发送|输入)(?:一句)?[\s\""'“”「」『』`*]*(@[A-Za-z0-9_\-\.\u4e00-\u9fff ]{1,48}?[\s\""'“”「」『』`*]+)?继续(?:即可|就行|以继续|[""'”」』`*\s，,。！!：:]|$)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+        private static readonly Regex ExplicitReplyContinueEnRegex = new Regex(
+            @"\b(?:please\s+)(?:reply|say|type|send)(?:\s+with)?[\s\""'`*]+(@[A-Za-z0-9_\-\. ]{1,48}?[\s\""'`*]+)?continue\b",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+        // Strips quoted example literals (not preceded by 回复/发送/输入/reply/say/type/send) and meta-feature compound nouns
+        // so technical discussions about gemini-approve itself never self-trigger.
+        private static readonly Regex NonReplyQuotedLiteralRegex = new Regex(
+            @"(?<!(?:回复|回一句|发送|输入|reply\s*|say\s*|type\s*|send\s*)[\s一句]*)(?:\""[^\""\r\n]{1,36}\""|“[^”\r\n]{1,36}”)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+        private static readonly Regex MetaFeatureMentionRegex = new Regex(
+            @"(?:步数|步骤|单轮)(?:上限|限制|触顶)(?:监测|检测|自动|功能|逻辑|规则|配置|词表|匹配|移植|代码|问题)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        public static string NormalizeTextForMatch(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            return raw
+                .Replace('\u2018', '\'')
+                .Replace('\u2019', '\'')
+                .Replace('\u00a0', ' ');
+        }
+
+        private static bool IsCjkOrQuote(char c)
+        {
+            if (c >= '\u4e00' && c <= '\u9fff') return true;
+            return c == '“' || c == '”' || c == '「' || c == '」' || c == '『' || c == '』' || c == '"' || c == '\'';
+        }
+
+        /// <summary>
+        /// Collapses artificial whitespace inserted when Chromium UIA splits inline
+        /// &lt;strong&gt; / &lt;code&gt; spans inside a Chinese sentence into separate Text nodes.
+        /// </summary>
+        private static string CollapseCjkInlineBreaks(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            var sb = new StringBuilder(text.Length);
+            int i = 0;
+            while (i < text.Length)
+            {
+                char c = text[i];
+                if (char.IsWhiteSpace(c))
+                {
+                    int j = i + 1;
+                    while (j < text.Length && char.IsWhiteSpace(text[j])) j++;
+                    char prev = sb.Length > 0 ? sb[sb.Length - 1] : '\0';
+                    char next = j < text.Length ? text[j] : '\0';
+                    if (IsCjkOrQuote(prev) && IsCjkOrQuote(next))
+                    {
+                        // Drop artificial break between CJK / quote spans
+                    }
+                    else if (sb.Length > 0 && prev != ' ')
+                    {
+                        sb.Append(' ');
+                    }
+                    i = j;
+                }
+                else
+                {
+                    sb.Append(c);
+                    i++;
+                }
+            }
+            return sb.ToString();
+        }
+
+        public bool MatchesContinuePrompt(IList<string> lines)
+        {
+            if (!Enabled || lines == null || lines.Count == 0) return false;
+
+            string rawJoined = NormalizeTextForMatch(string.Join("\n", lines));
+            if (string.IsNullOrWhiteSpace(rawJoined)) return false;
+
+            // Remove quoted example literals (when not part of "回复 '继续'") and meta-feature compound nouns
+            string sanitized = NonReplyQuotedLiteralRegex.Replace(rawJoined, " ");
+            sanitized = MetaFeatureMentionRegex.Replace(sanitized, " ");
+
+            string spaceJoined = Regex.Replace(sanitized, @"\s+", " ").Trim();
+            string cjkCompact = CollapseCjkInlineBreaks(sanitized);
+            string asciiQuoteNormalized = cjkCompact.Replace('“', '"').Replace('”', '"');
+
+            if (MatchPhrases != null)
+            {
+                for (int i = 0; i < MatchPhrases.Count; i++)
+                {
+                    string phrase = NormalizeTextForMatch(MatchPhrases[i]);
+                    if (string.IsNullOrEmpty(phrase)) continue;
+                    string phraseAsciiQuotes = phrase.Replace('“', '"').Replace('”', '"');
+
+                    if (sanitized.IndexOf(phrase, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        spaceJoined.IndexOf(phrase, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        cjkCompact.IndexOf(phrase, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        asciiQuoteNormalized.IndexOf(phraseAsciiQuotes, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            if (ExplicitReplyContinueRegex.IsMatch(spaceJoined) ||
+                ExplicitReplyContinueRegex.IsMatch(cjkCompact) ||
+                ExplicitReplyContinueEnRegex.IsMatch(spaceJoined))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        public static string ButtonLabel(string value)
+        {
+            string cleaned = LabelPolicy.NormalizeLabel(value);
+            if (string.IsNullOrEmpty(cleaned)) return "";
+            string[] parens = new[] { "（", "(" };
+            foreach (string open in parens)
+            {
+                int idx = cleaned.IndexOf(open, StringComparison.Ordinal);
+                if (idx > 0)
+                {
+                    cleaned = cleaned.Substring(0, idx).Trim();
+                }
+            }
+            return cleaned;
+        }
+
+        public bool IsSendButton(string automationId, string className, IEnumerable<string> texts)
+        {
+            string id = automationId ?? "";
+            if (string.Equals(id, "send_button", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(id, "submit_button", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(id, "chat_input_send_button", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (texts != null)
+            {
+                foreach (string raw in texts)
+                {
+                    string lbl = ButtonLabel(raw);
+                    if (!string.IsNullOrEmpty(lbl) && SendButtonLabels.Contains(lbl))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        public bool IsStopButton(string automationId, string className, IEnumerable<string> texts)
+        {
+            string id = automationId ?? "";
+            if (string.Equals(id, "stop_button", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (texts != null)
+            {
+                foreach (string raw in texts)
+                {
+                    string lbl = ButtonLabel(raw);
+                    if (!string.IsNullOrEmpty(lbl) && StopButtonLabels.Contains(lbl))
+                        return true;
+                }
+            }
+            return false;
+        }
+    }
+
     public sealed class LabelPolicy
     {
         public List<string> Allow = new List<string>
@@ -35,6 +244,13 @@ namespace GeminiApprove
         {
             "需要注意", "Needs attention"
         };
+
+        public List<string> InProgress = new List<string>
+        {
+            "进行中", "In progress"
+        };
+
+        public AutoContinuePolicy AutoContinue = new AutoContinuePolicy();
 
         private static readonly string[] ShortcutSuffixes = new[]
         {
@@ -92,19 +308,38 @@ namespace GeminiApprove
             return false;
         }
 
-        public bool NeedsAttention(IEnumerable<string> texts)
+        public static bool HasSidebarMarker(IEnumerable<string> texts, IEnumerable<string> markers)
         {
-            if (texts == null) return false;
+            if (texts == null || markers == null) return false;
             foreach (string raw in texts)
             {
                 if (string.IsNullOrEmpty(raw)) continue;
                 string s = raw.Trim();
-                foreach (string marker in Attention)
+                foreach (string marker in markers)
                 {
                     if (string.IsNullOrEmpty(marker)) continue;
                     // Exact match on a standalone badge text node
                     if (string.Equals(s, marker, StringComparison.Ordinal)) return true;
-                    // Delimited state field appended after quoted title or separator
+
+                    // Quoted title followed by state fields (e.g. “任务”，进行中)
+                    int closeIdx = -1;
+                    if (s.StartsWith("“", StringComparison.Ordinal)) closeIdx = s.LastIndexOf('”');
+                    else if (s.StartsWith("\"", StringComparison.Ordinal) && s.Length > 1) closeIdx = s.LastIndexOf('"');
+                    else if (s.StartsWith("「", StringComparison.Ordinal)) closeIdx = s.LastIndexOf('」');
+
+                    if (closeIdx > 0 && closeIdx + 1 < s.Length)
+                    {
+                        string tail = s.Substring(closeIdx + 1);
+                        string[] qParts = tail.Split(new[] { '\n', '\r', ',', '，', '。', '·', '|' }, StringSplitOptions.RemoveEmptyEntries);
+                        for (int i = 0; i < qParts.Length; i++)
+                        {
+                            if (string.Equals(qParts[i].Trim(), marker, StringComparison.Ordinal))
+                                return true;
+                        }
+                        continue;
+                    }
+
+                    // Delimited state field appended after separator
                     string[] parts = s.Split(new[] { '\n', '\r', ',', '，', '。', '·', '|' }, StringSplitOptions.RemoveEmptyEntries);
                     if (parts.Length > 1)
                     {
@@ -117,6 +352,16 @@ namespace GeminiApprove
                 }
             }
             return false;
+        }
+
+        public bool NeedsAttention(IEnumerable<string> texts)
+        {
+            return HasSidebarMarker(texts, Attention);
+        }
+
+        public bool IsInProgress(IEnumerable<string> texts)
+        {
+            return HasSidebarMarker(texts, InProgress);
         }
     }
 
@@ -177,7 +422,7 @@ namespace GeminiApprove
 
         public override int GetHashCode()
         {
-            unchecked { return (Scope.GetHashCode() * 397) ^ _joined.GetHashCode(); }
+            unchecked { return ((Scope != null ? Scope.GetHashCode() : 0) * 397) ^ _joined.GetHashCode(); }
         }
 
         public static bool operator ==(CardID a, CardID b)
@@ -211,7 +456,7 @@ namespace GeminiApprove
 
         public override int GetHashCode()
         {
-            unchecked { return (Card.GetHashCode() * 397) ^ Label.GetHashCode(); }
+            unchecked { return ((Card != null ? Card.GetHashCode() : 0) * 397) ^ Label.GetHashCode(); }
         }
 
         public static bool operator ==(Approval a, Approval b)
@@ -222,6 +467,76 @@ namespace GeminiApprove
         }
 
         public static bool operator !=(Approval a, Approval b) { return !(a == b); }
+    }
+
+    public sealed class ContinuePrompt : IEquatable<ContinuePrompt>
+    {
+        public Scope Scope { get; private set; }
+        public List<string> Body { get; private set; }
+        private readonly string _joined;
+
+        public ContinuePrompt(Scope scope, List<string> body)
+        {
+            Scope = scope;
+            Body = body ?? new List<string>();
+            _joined = string.Join("\u001f", Body);
+        }
+
+        public bool Equals(ContinuePrompt other)
+        {
+            if (ReferenceEquals(other, null)) return false;
+            return Scope == other.Scope && string.Equals(_joined, other._joined, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object obj) { return Equals(obj as ContinuePrompt); }
+
+        public override int GetHashCode()
+        {
+            unchecked { return ((Scope != null ? Scope.GetHashCode() : 0) * 397) ^ _joined.GetHashCode(); }
+        }
+
+        public static bool operator ==(ContinuePrompt a, ContinuePrompt b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (ReferenceEquals(a, null) || ReferenceEquals(b, null)) return false;
+            return a.Equals(b);
+        }
+
+        public static bool operator !=(ContinuePrompt a, ContinuePrompt b) { return !(a == b); }
+    }
+
+    public sealed class ContinueIntent : IEquatable<ContinueIntent>
+    {
+        public ContinuePrompt Prompt { get; private set; }
+        public string Message { get; private set; }
+
+        public ContinueIntent(ContinuePrompt prompt, string message)
+        {
+            Prompt = prompt;
+            Message = message ?? "";
+        }
+
+        public bool Equals(ContinueIntent other)
+        {
+            if (ReferenceEquals(other, null)) return false;
+            return Prompt == other.Prompt && string.Equals(Message, other.Message, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object obj) { return Equals(obj as ContinueIntent); }
+
+        public override int GetHashCode()
+        {
+            unchecked { return ((Prompt != null ? Prompt.GetHashCode() : 0) * 397) ^ Message.GetHashCode(); }
+        }
+
+        public static bool operator ==(ContinueIntent a, ContinueIntent b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (ReferenceEquals(a, null) || ReferenceEquals(b, null)) return false;
+            return a.Equals(b);
+        }
+
+        public static bool operator !=(ContinueIntent a, ContinueIntent b) { return !(a == b); }
     }
 
     public sealed class CardView
@@ -236,6 +551,7 @@ namespace GeminiApprove
         public string Id { get; set; }
         public bool Attention { get; set; }
         public bool Actionable { get; set; }
+        public bool InProgress { get; set; }
     }
 
     public sealed class WindowView
@@ -246,6 +562,8 @@ namespace GeminiApprove
         public bool ComposerEmpty { get; set; }
         public List<RowView> Rows { get; set; }
         public List<CardView> Cards { get; set; }
+        public bool IsGenerating { get; set; }
+        public ContinuePrompt ContinuePrompt { get; set; }
 
         public Scope Scope
         {
@@ -304,6 +622,10 @@ namespace GeminiApprove
     public sealed class InterpretedWindow
     {
         public WindowView View;
+        public int? ComposerKey;
+        public int? SendButtonKey;
+        public int? StopButtonKey;
+        public int? ContinueAnchorKey;
         public Dictionary<string, int> RowKeys = new Dictionary<string, int>(StringComparer.Ordinal);
         public Dictionary<CardID, ApprovalBinding> ApprovalKeys = new Dictionary<CardID, ApprovalBinding>();
     }
@@ -379,12 +701,17 @@ namespace GeminiApprove
             return null;
         }
 
-        private static bool IsSidebarNode(InterfaceNode node)
+        /// <summary>
+        /// Distinguishes actual sidebar drawer containers from root &lt;body&gt; state classes
+        /// such as "chat-app-side-nav-open" or "sidenav-mavatar-migration-enabled".
+        /// </summary>
+        public static bool IsSidebarClassName(string cls)
         {
-            if (node == null) return false;
-            string cls = node.ClassName ?? "";
-            if (cls.IndexOf("side-nav", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                cls.IndexOf("sidenav", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            if (string.IsNullOrEmpty(cls)) return false;
+            if (cls.IndexOf("sidenav-with-history-container", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cls.IndexOf("mystuff-side-nav", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cls.IndexOf("bard-sidenav", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cls.IndexOf("mat-sidenav", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 cls.IndexOf("mat-drawer", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 cls.IndexOf("conversations-container", StringComparison.OrdinalIgnoreCase) >= 0)
             {
@@ -393,12 +720,63 @@ namespace GeminiApprove
             return false;
         }
 
+        public static bool IsVisuallyHiddenClassName(string cls)
+        {
+            if (string.IsNullOrEmpty(cls)) return false;
+            return cls.IndexOf("cdk-visually-hidden", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("screen-reader-", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("sr-only", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static bool IsThinkingClassName(string cls)
+        {
+            if (string.IsNullOrEmpty(cls)) return false;
+            return cls.IndexOf("thinking-collapsible", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("thinking-header", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("thoughts-container", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("code-block", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static bool IsUserQueryNode(string automationId, string cls)
+        {
+            string id = automationId ?? "";
+            string c = cls ?? "";
+            if (id.StartsWith("user-query-content", StringComparison.OrdinalIgnoreCase)) return true;
+            if (c.IndexOf("query-content", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                c.IndexOf("user-query-bubble", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        public static bool IsAssistantMarkdownNode(string automationId, string cls)
+        {
+            string id = automationId ?? "";
+            string c = cls ?? "";
+            if (id.StartsWith("model-response-message-content", StringComparison.OrdinalIgnoreCase)) return true;
+            if (c.IndexOf("markdown-main-panel", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        public static bool IsResponseContainerNode(string cls)
+        {
+            if (string.IsNullOrEmpty(cls)) return false;
+            return cls.IndexOf("response-container", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool IsSidebarNode(InterfaceNode node)
+        {
+            if (node == null) return false;
+            if (string.Equals(node.ControlType, "Navigation", StringComparison.Ordinal)) return true;
+            return IsSidebarClassName(node.ClassName);
+        }
+
         private static bool IsNavigationAncestry(List<InterfaceNode> ancestry)
         {
             for (int i = 0; i < ancestry.Count; i++)
             {
                 if (IsSidebarNode(ancestry[i])) return true;
-                if (string.Equals(ancestry[i].ControlType, "Navigation", StringComparison.Ordinal)) return true;
             }
             return false;
         }
@@ -409,17 +787,30 @@ namespace GeminiApprove
             var rows = new List<RowCandidate>();
             var controls = new List<ControlCandidate>();
             var composers = new List<InterfaceNode>();
+            var sendButtons = new List<InterfaceNode>();
+            var stopButtons = new List<InterfaceNode>();
+            InterfaceNode chatHistoryNode = null;
 
             Action<InterfaceNode, List<InterfaceNode>> inspect = null;
             inspect = (node, ancestry) =>
             {
                 nodes[node.Key] = node;
+                bool inSidebar = IsNavigationAncestry(ancestry) || IsSidebarNode(node);
+
+                if (!inSidebar && chatHistoryNode == null &&
+                    !string.IsNullOrEmpty(node.ClassName) &&
+                    node.ClassName.IndexOf("chat-history", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    node.ClassName.IndexOf("chat-historyImmersive", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    chatHistoryNode = node;
+                }
 
                 // 1. Sidebar conversation links: Hyperlink with https://gemini.google.com/app/<id>
                 if (string.Equals(node.ControlType, "Hyperlink", StringComparison.Ordinal))
                 {
-                    string convId = ExtractConversationId(node.Value);
-                    if (convId != null)
+                    bool isConv;
+                    string routeKey = ExtractRouteKey(node.Value, out isConv);
+                    if (routeKey != null)
                     {
                         string cls = node.ClassName ?? "";
                         bool isActive = node.Selected ||
@@ -427,17 +818,19 @@ namespace GeminiApprove
                                         cls.IndexOf("mdc-list-item--activated", StringComparison.OrdinalIgnoreCase) >= 0;
 
                         var badgeTexts = new List<string>();
-                        if (!string.IsNullOrEmpty(node.Name)) badgeTexts.Add(node.Name);
-                        CollectShortTexts(node, badgeTexts, 3);
-                        // Also check immediate parent container for sibling attention badge text
-                        if (ancestry.Count > 0)
+                        if (isConv)
                         {
-                            InterfaceNode parent = ancestry[ancestry.Count - 1];
-                            foreach (InterfaceNode sib in parent.Children)
+                            if (!string.IsNullOrEmpty(node.Name)) badgeTexts.Add(node.Name);
+                            CollectShortTexts(node, badgeTexts, 3);
+                            if (ancestry.Count > 0)
                             {
-                                if (sib.Key == node.Key) continue;
-                                if (string.Equals(sib.ControlType, "Text", StringComparison.Ordinal) && !string.IsNullOrEmpty(sib.Name))
-                                    badgeTexts.Add(sib.Name);
+                                InterfaceNode parent = ancestry[ancestry.Count - 1];
+                                foreach (InterfaceNode sib in parent.Children)
+                                {
+                                    if (sib.Key == node.Key) continue;
+                                    if (string.Equals(sib.ControlType, "Text", StringComparison.Ordinal) && !string.IsNullOrEmpty(sib.Name))
+                                        badgeTexts.Add(sib.Name);
+                                }
                             }
                         }
 
@@ -445,8 +838,9 @@ namespace GeminiApprove
                         {
                             Row = new RowView
                             {
-                                Id = convId,
-                                Attention = policy.NeedsAttention(badgeTexts),
+                                Id = routeKey,
+                                Attention = isConv && policy.NeedsAttention(badgeTexts),
+                                InProgress = isConv && policy.IsInProgress(badgeTexts),
                                 Actionable = node.Actionable
                             },
                             Key = node.Key,
@@ -457,7 +851,7 @@ namespace GeminiApprove
                 }
 
                 // 2. Composer edit box
-                if (string.Equals(node.ControlType, "Edit", StringComparison.Ordinal))
+                if (!inSidebar && string.Equals(node.ControlType, "Edit", StringComparison.Ordinal))
                 {
                     string cls = node.ClassName ?? "";
                     if (cls.IndexOf("ql-editor", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -467,11 +861,21 @@ namespace GeminiApprove
                     }
                 }
 
-                // 3. Approval / Reject buttons inside the chat transcript (not sidebar, not window caption)
-                if (string.Equals(node.ControlType, "Button", StringComparison.Ordinal) &&
-                    !string.Equals(node.ClassName, "WinCaptionButton", StringComparison.Ordinal) &&
-                    !IsNavigationAncestry(ancestry))
+                // 3. Buttons inside the chat/composer area (not sidebar, not window caption)
+                if (!inSidebar &&
+                    string.Equals(node.ControlType, "Button", StringComparison.Ordinal) &&
+                    !string.Equals(node.ClassName, "WinCaptionButton", StringComparison.Ordinal))
                 {
+                    string[] btnTexts = string.IsNullOrEmpty(node.Name) ? new string[0] : new[] { node.Name };
+                    if (node.Actionable && policy.AutoContinue.IsStopButton(node.AutomationId, node.ClassName, btnTexts))
+                    {
+                        stopButtons.Add(node);
+                    }
+                    else if (node.Actionable && policy.AutoContinue.IsSendButton(node.AutomationId, node.ClassName, btnTexts))
+                    {
+                        sendButtons.Add(node);
+                    }
+
                     string label = LabelPolicy.NormalizeLabel(node.Name);
                     bool isReject = policy.IsRejectLabel(label);
                     bool isAllow = !isReject && policy.Allow.Contains(label);
@@ -516,25 +920,21 @@ namespace GeminiApprove
 
             inspect(root, new List<InterfaceNode>());
 
-            // Deduplicate sidebar rows by ID
             var rowCounts = rows.GroupBy(r => r.Row.Id, StringComparer.Ordinal)
                                 .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
             var uniqueRows = rows.Where(r => rowCounts[r.Row.Id] == 1).ToList();
             var selectedRows = uniqueRows.Where(r => r.IsSelected).ToList();
 
             string currentSelection = null;
+            RowCandidate currentRow = null;
             if (selectedRows.Count == 1)
             {
-                currentSelection = selectedRows[0].Row.Id;
+                currentRow = selectedRows[0];
+                currentSelection = currentRow.Row.Id;
             }
-            else if (!string.IsNullOrEmpty(root.Name))
+            else if (!string.IsNullOrEmpty(root.Name) && uniqueRows.Count == 0)
             {
-                // Fallback: if sidebar is collapsed (no sidebar rows), use Document title as synthetic scope
-                // so inline cards in the currently visible conversation can still be approved safely!
-                if (uniqueRows.Count == 0)
-                {
-                    currentSelection = "doc:" + root.Name.Trim();
-                }
+                currentSelection = "doc:" + root.Name.Trim();
             }
 
             InterfaceNode composer = composers.Count == 1 ? composers[0] : null;
@@ -542,13 +942,22 @@ namespace GeminiApprove
             if (composer != null && !composer.Focused)
             {
                 string cls = composer.ClassName ?? "";
-                composerEmpty = cls.IndexOf("ql-blank", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                string.IsNullOrEmpty(composer.Value);
+                if (cls.IndexOf("ql-editor", StringComparison.OrdinalIgnoreCase) >= 0)
+                    composerEmpty = cls.IndexOf("ql-blank", StringComparison.OrdinalIgnoreCase) >= 0;
+                else
+                    composerEmpty = cls.IndexOf("ql-blank", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    string.IsNullOrEmpty(composer.Value);
             }
+
+            InterfaceNode stopButton = stopButtons.FirstOrDefault();
+            InterfaceNode sendButton = sendButtons.Count == 1 ? sendButtons[0] : null;
+            bool isGenerating = stopButton != null || (currentRow != null && currentRow.Row.InProgress);
 
             var cards = new List<CardView>();
             var bindings = new Dictionary<CardID, ApprovalBinding>();
             bool uncertainControls = false;
+            ContinuePrompt continuePrompt = null;
+            int? continueAnchorKey = null;
 
             if (!string.IsNullOrEmpty(currentSelection))
             {
@@ -631,7 +1040,6 @@ namespace GeminiApprove
                     if (!recorded) uncertainControls = true;
                 };
 
-                // Deepest/smallest control clusters first
                 var possible = grouped.Keys
                     .OrderBy(k => grouped[k].Count)
                     .ThenByDescending(k => k)
@@ -649,12 +1057,25 @@ namespace GeminiApprove
                     record(allow, key, cluster, true);
                 }
 
-                // Track unpaired controls for presence, never approve them
                 foreach (ControlCandidate c in controls)
                 {
                     if (claimed.Contains(c.Key)) continue;
                     if (c.Ancestors.Count > 0) record(c, c.Ancestors[0], new List<ControlCandidate> { c }, false);
                     else uncertainControls = true;
+                }
+
+                if (policy.AutoContinue.Enabled && !isGenerating && cards.Count == 0 &&
+                    composer != null && !currentSelection.StartsWith("route:", StringComparison.Ordinal) &&
+                    chatHistoryNode != null)
+                {
+                    int anchorKey;
+                    List<string> assistantLines = ExtractLatestAssistantReplyFromHistory(chatHistoryNode, policy, out anchorKey);
+                    if (assistantLines != null && assistantLines.Count > 0 &&
+                        policy.AutoContinue.MatchesContinuePrompt(assistantLines))
+                    {
+                        continuePrompt = new ContinuePrompt(scope, assistantLines);
+                        continueAnchorKey = anchorKey;
+                    }
                 }
             }
 
@@ -667,12 +1088,130 @@ namespace GeminiApprove
                     Complete = complete && !uncertainControls,
                     ComposerEmpty = composerEmpty,
                     Rows = uniqueRows.Select(r => r.Row).ToList(),
-                    Cards = cards
-                }
+                    Cards = cards,
+                    IsGenerating = isGenerating,
+                    ContinuePrompt = continuePrompt
+                },
+                ComposerKey = composer != null ? (int?)composer.Key : null,
+                SendButtonKey = sendButton != null ? (int?)sendButton.Key : null,
+                StopButtonKey = stopButton != null ? (int?)stopButton.Key : null,
+                ContinueAnchorKey = continueAnchorKey
             };
             foreach (RowCandidate r in uniqueRows) result.RowKeys[r.Row.Id] = r.Key;
             result.ApprovalKeys = bindings;
             return result;
+        }
+
+        /// <summary>
+        /// Walks chat-history children from newest (bottom) to oldest (top).
+        /// Stops immediately if the newest turn is a user query without a subsequent assistant reply,
+        /// and excludes thinking-collapsible / visually-hidden screen-reader labels.
+        /// </summary>
+        public static List<string> ExtractLatestAssistantReplyFromHistory(InterfaceNode chatHistory, LabelPolicy policy, out int anchorKey)
+        {
+            anchorKey = 0;
+            if (chatHistory == null || chatHistory.Children == null) return null;
+
+            for (int i = chatHistory.Children.Count - 1; i >= 0; i--)
+            {
+                InterfaceNode child = chatHistory.Children[i];
+                if (IsVisuallyHiddenClassName(child.ClassName)) continue;
+
+                // Search for assistant markdown panel vs user query inside this turn item
+                InterfaceNode mdNode = FindFirstAssistantMarkdown(child, 0, 6);
+                if (mdNode != null)
+                {
+                    List<string> body = ExtractMarkdownTexts(mdNode, policy);
+                    anchorKey = mdNode.Key;
+                    return body;
+                }
+
+                if (ContainsResponseContainer(child, 0, 4))
+                {
+                    // Newest turn is an assistant response container whose markdown panel is empty
+                    return null;
+                }
+
+                if (ContainsUserQuery(child, 0, 4))
+                {
+                    // Newest turn is a user query with no assistant reply below it
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        private static InterfaceNode FindFirstAssistantMarkdown(InterfaceNode node, int depth, int maxDepth)
+        {
+            if (node == null || depth > maxDepth) return null;
+            if (IsThinkingClassName(node.ClassName) || IsVisuallyHiddenClassName(node.ClassName)) return null;
+            if (IsAssistantMarkdownNode(node.AutomationId, node.ClassName)) return node;
+            for (int i = 0; i < node.Children.Count; i++)
+            {
+                InterfaceNode found = FindFirstAssistantMarkdown(node.Children[i], depth + 1, maxDepth);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        private static bool ContainsResponseContainer(InterfaceNode node, int depth, int maxDepth)
+        {
+            if (node == null || depth > maxDepth) return false;
+            if (IsResponseContainerNode(node.ClassName)) return true;
+            for (int i = 0; i < node.Children.Count; i++)
+            {
+                if (ContainsResponseContainer(node.Children[i], depth + 1, maxDepth)) return true;
+            }
+            return false;
+        }
+
+        private static bool ContainsUserQuery(InterfaceNode node, int depth, int maxDepth)
+        {
+            if (node == null || depth > maxDepth) return false;
+            if (IsUserQueryNode(node.AutomationId, node.ClassName)) return true;
+            for (int i = 0; i < node.Children.Count; i++)
+            {
+                if (ContainsUserQuery(node.Children[i], depth + 1, maxDepth)) return true;
+            }
+            return false;
+        }
+
+        public static List<string> ExtractMarkdownTexts(InterfaceNode root, LabelPolicy policy)
+        {
+            var parts = new List<string>();
+            int size = 0;
+
+            Action<InterfaceNode, int> gather = null;
+            gather = (node, depth) =>
+            {
+                if (node == null || depth > 18 || size > 32768) return;
+                if (IsSidebarNode(node) || IsThinkingClassName(node.ClassName) || IsVisuallyHiddenClassName(node.ClassName))
+                    return;
+                if (string.Equals(node.ControlType, "Button", StringComparison.Ordinal)) return;
+
+                if (TextTypes.Contains(node.ControlType))
+                {
+                    var seen = new HashSet<string>(StringComparer.Ordinal);
+                    string[] rawTexts = new[] { node.Name, node.Value };
+                    foreach (string raw in rawTexts)
+                    {
+                        if (string.IsNullOrEmpty(raw)) continue;
+                        string trimmed = raw.Trim();
+                        if (trimmed.Length > 0 && seen.Add(trimmed))
+                        {
+                            parts.Add(trimmed);
+                            size += trimmed.Length * 2;
+                        }
+                    }
+                }
+                for (int i = 0; i < node.Children.Count; i++)
+                {
+                    gather(node.Children[i], depth + 1);
+                }
+            };
+
+            gather(root, 0);
+            return parts;
         }
 
         private static void CollectShortTexts(InterfaceNode node, List<string> target, int maxDepth)
