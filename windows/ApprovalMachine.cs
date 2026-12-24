@@ -54,8 +54,9 @@ namespace GeminiApprove
         public double FollowIdleBackoff = 600.0;
 
         public bool AutoContinue = false;
-        public bool CheckOnComplete = true;
+        public bool CheckOnComplete = false;
         public double CompletionConfirmSeconds = 4.5;
+        public double[] EmptyVisitLadder = new[] { 120.0, 600.0, 1800.0 };
         public double ContinueMinRunSeconds = 180.0;
         public bool ContinueAdaptiveMinRun = true;
         public double ContinueMaxMinRunSeconds = 900.0;
@@ -144,6 +145,7 @@ namespace GeminiApprove
         public string Message;
         public bool Done;
         public bool Rescan;
+        public bool MutedConversationsChanged;
         public double? RecordedContinueRun;
         public List<StepTiming> Timings = new List<StepTiming>();
     }
@@ -161,8 +163,16 @@ namespace GeminiApprove
             public double End;
             public double QuietUntil;
             public bool SawCard;
+            public bool SawHumanPrompt;
             public bool StopAfterReturn;
             public bool IsCompletionCheck;
+        }
+
+        private sealed class MutedConversationState
+        {
+            public bool SawHumanPrompt;
+            public double? AttentionAbsentSince;
+            public double? PromptAbsentWhileSelectedSince;
         }
 
         private sealed class PressPlan
@@ -233,6 +243,9 @@ namespace GeminiApprove
         private const double RefreshBudget = 15.0;
         private const double VerificationBudget = 12.0;
         private const double ConsecutiveResetWindow = 600.0;
+        public const double WindowCloseGraceSeconds = 15.0;
+        private const double MutedAttentionClearSeconds = 15.0;
+        private const double MutedSelectedClearSeconds = 1.0;
         private const double RecheckGap = 0.12;
         private const double ActivePoll = 0.15;
 
@@ -259,9 +272,15 @@ namespace GeminiApprove
         private readonly ContinueTimingStats _timingStats;
         private readonly Dictionary<Scope, int> _emptyVisits = new Dictionary<Scope, int>();
         private readonly Dictionary<Scope, double> _emptyVisitLastAt = new Dictionary<Scope, double>();
+        private readonly Dictionary<string, MutedConversationState> _mutedConversations = new Dictionary<string, MutedConversationState>(StringComparer.Ordinal);
+        private readonly Dictionary<int, double> _windowMissingSince = new Dictionary<int, double>();
         private readonly Dictionary<int, double> _navigationQuietUntil = new Dictionary<int, double>();
+        private bool _mutedDirty = false;
 
-        public ApprovalMachine(MachineOptions options, IEnumerable<double> initialTimingSamples = null)
+        public ApprovalMachine(
+            MachineOptions options,
+            IEnumerable<double> initialTimingSamples = null,
+            IEnumerable<string> initialMutedConversations = null)
         {
             _options = options;
             _timingStats = new ContinueTimingStats
@@ -276,9 +295,29 @@ namespace GeminiApprove
             {
                 foreach (double s in initialTimingSamples) _timingStats.Record(s);
             }
+            if (initialMutedConversations != null)
+            {
+                foreach (string conv in initialMutedConversations)
+                {
+                    if (IsRealConversationId(conv))
+                    {
+                        _mutedConversations[conv] = new MutedConversationState
+                        {
+                            SawHumanPrompt = true,
+                            AttentionAbsentSince = null,
+                            PromptAbsentWhileSelectedSince = null
+                        };
+                    }
+                }
+            }
         }
 
         public List<double> ContinueTimingSamples { get { return new List<double>(_timingStats.Samples); } }
+
+        public List<string> MutedConversations
+        {
+            get { return _mutedConversations.Keys.OrderBy(x => x, StringComparer.Ordinal).ToList(); }
+        }
 
         public double EffectiveMinRunSeconds
         {
@@ -373,11 +412,47 @@ namespace GeminiApprove
             _pendingCompletionChecks.Clear();
             _emptyVisits.Clear();
             _emptyVisitLastAt.Clear();
+            _windowMissingSince.Clear();
             _navigationQuietUntil.Clear();
             return new Step();
         }
 
+        public static bool IsRealConversationId(string id)
+        {
+            return !string.IsNullOrEmpty(id) &&
+                   !id.StartsWith("route:", StringComparison.Ordinal) &&
+                   !id.StartsWith("doc:", StringComparison.Ordinal);
+        }
+
+        private static bool CanReturnToRow(RowView r)
+        {
+            return r != null && (r.Actionable || r.Returnable);
+        }
+
+        private bool IsScopeLost(Snapshot snapshot, Scope scope)
+        {
+            if (snapshot == null || snapshot.Windows == null || scope == null) return false;
+            WindowView w = snapshot.Window(scope.Window);
+            if (w == null)
+            {
+                return !_windowMissingSince.ContainsKey(scope.Window);
+            }
+            if (string.IsNullOrEmpty(w.Selection)) return false;
+            return !string.Equals(w.Selection, scope.Conversation, StringComparison.Ordinal);
+        }
+
         public Step Tick(Snapshot snapshot, double now, Delay delay)
+        {
+            Step step = TickCore(snapshot, now, delay);
+            if (_mutedDirty)
+            {
+                step.MutedConversationsChanged = true;
+                _mutedDirty = false;
+            }
+            return step;
+        }
+
+        private Step TickCore(Snapshot snapshot, double now, Delay delay)
         {
             Maintain(snapshot, now);
 
@@ -432,14 +507,19 @@ namespace GeminiApprove
                         Scope origin = w.Scope;
                         if (origin == null || w.Cards.Count > 0 || NextContinue(w, now) != null) continue;
                         RowView originRow = w.Row(origin.Conversation);
-                        if (_options.SwitchBack && (originRow == null || !originRow.Actionable)) continue;
+                        bool originCanReturn = _options.SwitchBack
+                            ? (originRow != null && originRow.Actionable)
+                            : CanReturnToRow(originRow);
+                        if (!originCanReturn) continue;
 
                         RowView targetRow = w.Rows.FirstOrDefault(r =>
                         {
+                            if (!IsRealConversationId(r.Id)) return false;
                             var t = new Scope(w.Id, r.Id);
                             double after;
                             bool cooled = !_followAfter.TryGetValue(t, out after) || now >= after;
-                            return t != origin && r.Actionable && r.Attention && cooled;
+                            bool muted = _mutedConversations.ContainsKey(r.Id);
+                            return t != origin && r.Actionable && r.Attention && cooled && !muted;
                         });
                         if (targetRow != null)
                         {
@@ -456,7 +536,8 @@ namespace GeminiApprove
                         {
                             Scope completionTarget = _pendingCompletionChecks.FirstOrDefault(candidate =>
                             {
-                                if (candidate.Window != w.Id || candidate == origin) return false;
+                                if (candidate.Window != w.Id || candidate == origin || !IsRealConversationId(candidate.Conversation))
+                                    return false;
                                 RowView cr = w.Row(candidate.Conversation);
                                 return cr != null && cr.Actionable && !cr.InProgress;
                             });
@@ -483,7 +564,7 @@ namespace GeminiApprove
                     {
                         PressPlan plan = _pressPlan;
                         Scope scope = plan.Approval.Card.Scope;
-                        if (snapshot.Lost(scope))
+                        if (IsScopeLost(snapshot, scope))
                         {
                             if (plan.Trip != null) return Finish(plan.Trip, "会话已变化，不自动切回");
                             return Reset();
@@ -508,7 +589,7 @@ namespace GeminiApprove
                         PressAttempt attempt = _pressAttempt;
                         PressPlan plan = attempt.Plan;
                         CardID card = plan.Approval.Card;
-                        if (snapshot.Lost(card.Scope))
+                        if (IsScopeLost(snapshot, card.Scope))
                         {
                             if (plan.Trip != null) return Finish(plan.Trip, "按压未确认：会话或窗口已变化，不自动切回");
                             return Reset("按压未确认：会话或窗口已变化");
@@ -542,7 +623,7 @@ namespace GeminiApprove
                     {
                         ContinuePlan plan = _continuePlan;
                         Scope scope = plan.Intent.Prompt.Scope;
-                        if (snapshot.Lost(scope))
+                        if (IsScopeLost(snapshot, scope))
                         {
                             if (plan.Trip != null) return Finish(plan.Trip, "会话已变化，不自动切回");
                             return Reset();
@@ -575,7 +656,7 @@ namespace GeminiApprove
                         ContinuePlan plan = attempt.Plan;
                         ContinuePrompt prompt = plan.Intent.Prompt;
                         Scope scope = prompt.Scope;
-                        if (snapshot.Lost(scope))
+                        if (IsScopeLost(snapshot, scope))
                         {
                             if (plan.Trip != null) return Finish(plan.Trip, "自动继续未确认：会话或窗口已变化，不自动切回");
                             return Reset("自动继续未确认：会话或窗口已变化");
@@ -633,13 +714,18 @@ namespace GeminiApprove
                 case StateKind.FollowScheduled:
                     {
                         Trip trip = _trip;
-                        if (snapshot.Lost(trip.Origin) || now >= _deadline) return Reset();
+                        if (IsScopeLost(snapshot, trip.Origin) || now >= _deadline) return Reset();
                         WindowView w = snapshot.Window(trip.Origin.Window);
                         if (w == null || w.Scope != trip.Origin) return new Step();
                         RowView originRow = w.Row(trip.Origin.Conversation);
                         RowView targetRow = w.Row(trip.Target.Conversation);
-                        bool originEligible = !_options.SwitchBack || (originRow != null && originRow.Actionable);
-                        bool targetEligible = targetRow != null && targetRow.Actionable &&
+                        bool originEligible = _options.SwitchBack
+                            ? (originRow != null && originRow.Actionable)
+                            : CanReturnToRow(originRow);
+                        bool targetMuted = !trip.IsCompletionCheck &&
+                                           !string.IsNullOrEmpty(trip.Target.Conversation) &&
+                                           _mutedConversations.ContainsKey(trip.Target.Conversation);
+                        bool targetEligible = targetRow != null && targetRow.Actionable && !targetMuted &&
                                               (trip.IsCompletionCheck ? !targetRow.InProgress : targetRow.Attention);
                         if (w.Cards.Count > 0 || NextContinue(w, now) != null || !originEligible || !targetEligible)
                         {
@@ -696,6 +782,11 @@ namespace GeminiApprove
                             trip.ArrivedAt = now;
                             trip.QuietUntil = now + (trip.IsCompletionCheck ? 3.5 : 4.0);
                             trip.End = now + 20.0;
+                            if (w.Cards.Count == 0 && w.HasHumanPrompt)
+                            {
+                                trip.SawHumanPrompt = true;
+                                trip.QuietUntil = Math.Min(trip.QuietUntil, now + 0.20);
+                            }
                             _state = StateKind.Visiting;
 
                             var step = new Step
@@ -728,7 +819,7 @@ namespace GeminiApprove
                             }
                             return step;
                         }
-                        if (now >= _deadline || (snapshot.Lost(trip.Origin) && snapshot.Lost(trip.Target)))
+                        if (now >= _deadline || (IsScopeLost(snapshot, trip.Origin) && IsScopeLost(snapshot, trip.Target)))
                         {
                             _followAfter[trip.Target] = now + 20.0;
                             _followClearableAt[trip.Target] = now + 3.0;
@@ -741,11 +832,14 @@ namespace GeminiApprove
                 case StateKind.Visiting:
                     {
                         Trip trip = _trip;
-                        if (snapshot.Lost(trip.Target))
+                        if (IsScopeLost(snapshot, trip.Target))
                         {
                             if (!trip.IsCompletionCheck && !trip.SawCard)
                             {
-                                RecordEmptyVisit(trip.Target, now);
+                                if (trip.SawHumanPrompt)
+                                    MuteConversation(trip.Target.Conversation, true);
+                                else
+                                    RecordEmptyVisit(trip.Target, now);
                             }
                             return Finish(trip, "会话已变化，不自动切回");
                         }
@@ -779,22 +873,38 @@ namespace GeminiApprove
                                 }
                             }
 
-                            if (!trip.SawCard && w.Complete && w.IsGenerating && w.Cards.Count == 0 && trip.EnteredTargetAt.HasValue)
+                            if (!trip.SawCard && w.Cards.Count == 0 && trip.EnteredTargetAt.HasValue)
                             {
-                                double fastSettle = trip.IsCompletionCheck ? 0.60 : 2.40;
-                                double fastExitAt = trip.EnteredTargetAt.Value + fastSettle;
-                                if (fastExitAt < trip.QuietUntil)
+                                if (w.HasHumanPrompt)
                                 {
-                                    trip.QuietUntil = fastExitAt;
+                                    trip.SawHumanPrompt = true;
+                                    double qExit = trip.EnteredTargetAt.Value + 0.20;
+                                    if (qExit < trip.QuietUntil) trip.QuietUntil = qExit;
+                                }
+                                else if (w.Complete)
+                                {
+                                    double fastSettle = trip.IsCompletionCheck
+                                        ? (w.IsGenerating ? 0.50 : 1.35)
+                                        : (w.IsGenerating ? 1.50 : 1.35);
+                                    double fastExitAt = trip.EnteredTargetAt.Value + fastSettle;
+                                    if (fastExitAt < trip.QuietUntil)
+                                    {
+                                        trip.QuietUntil = fastExitAt;
+                                    }
                                 }
                             }
                         }
                         if (!trip.StopAfterReturn && now < Math.Min(trip.QuietUntil, trip.End)) return new Step();
+                        if (!trip.StopAfterReturn && (w == null || w.Scope != trip.Target) && now < trip.End) return new Step();
 
-                        RowView originRow = (w != null && w.Scope == trip.Target && trip.Target.Window == trip.Origin.Window)
+                        bool targetReadable = w != null && w.Scope == trip.Target;
+                        RowView originRow = (targetReadable && trip.Target.Window == trip.Origin.Window)
                             ? w.Row(trip.Origin.Conversation)
                             : null;
-                        bool shouldReturn = _options.SwitchBack || (!trip.SawCard && originRow != null && originRow.Actionable);
+                        bool originReturnable = _options.SwitchBack
+                            ? (originRow != null && originRow.Actionable)
+                            : CanReturnToRow(originRow);
+                        bool shouldReturn = (_options.SwitchBack || !trip.SawCard) && originReturnable;
 
                         string msg;
                         if (trip.IsCompletionCheck)
@@ -803,7 +913,7 @@ namespace GeminiApprove
                             {
                                 msg = null;
                             }
-                            else if (w != null && w.Scope == trip.Target && w.IsGenerating)
+                            else if (targetReadable && w.IsGenerating)
                             {
                                 msg = shouldReturn ? "目标会话仍在运行，准备切回" : "目标会话仍在运行";
                             }
@@ -821,16 +931,38 @@ namespace GeminiApprove
                                 _followClearableAt[trip.Target] = now + 3.0;
                                 msg = null;
                             }
+                            else if (!targetReadable && !trip.SawHumanPrompt)
+                            {
+                                _followAfter[trip.Target] = now + 20.0;
+                                _followClearableAt[trip.Target] = now + 3.0;
+                                DeferNavigation(trip.Origin.Window, now);
+                                msg = "目标会话暂不可读，稍后再检查";
+                            }
                             else
                             {
-                                int retrySec = RecordEmptyVisit(trip.Target, now);
-                                msg = "目标未发现确认卡，" + retrySec + " 秒后再看";
+                                bool stoppedWithoutCard = trip.SawHumanPrompt ||
+                                    (targetReadable && w.Complete &&
+                                     !w.IsGenerating && w.Cards.Count == 0 && w.ContinuePrompt == null);
+                                if (stoppedWithoutCard)
+                                {
+                                    MuteConversation(trip.Target.Conversation, trip.SawHumanPrompt || (targetReadable && w.HasHumanPrompt));
+                                    _followAfter.Remove(trip.Target);
+                                    _followClearableAt.Remove(trip.Target);
+                                    msg = trip.SawHumanPrompt
+                                        ? "目标为提问/待人工输入卡片，暂停自动切入直至会话继续运行"
+                                        : "目标无确认卡且处于待人工状态，暂停自动切入直至会话继续运行";
+                                }
+                                else
+                                {
+                                    int retrySec = RecordEmptyVisit(trip.Target, now);
+                                    msg = "目标未发现确认卡，" + retrySec + " 秒后再看";
+                                }
                             }
                         }
 
                         if (!shouldReturn) return Finish(trip, msg);
 
-                        _due = now + Math.Max(RecheckGap, delay.Navigation);
+                        _due = now + (trip.SawCard ? Math.Max(RecheckGap, delay.Navigation) : RecheckGap);
                         _deadline = _due + RefreshBudget;
                         _state = StateKind.ReturnScheduled;
                         return new Step { Message = msg };
@@ -839,12 +971,15 @@ namespace GeminiApprove
                 case StateKind.ReturnScheduled:
                     {
                         Trip trip = _trip;
-                        if (snapshot.Lost(trip.Target) || now >= _deadline)
+                        if (IsScopeLost(snapshot, trip.Target) || now >= _deadline)
                             return Finish(trip, "未自动切回：原访问信息已变化或不可读");
                         WindowView w = snapshot.Window(trip.Target.Window);
                         if (w == null || w.Scope != trip.Target) return new Step();
                         RowView originRow = w.Row(trip.Origin.Conversation);
-                        if (originRow == null || !originRow.Actionable)
+                        bool originCanReturn = _options.SwitchBack
+                            ? (originRow != null && originRow.Actionable)
+                            : CanReturnToRow(originRow);
+                        if (!originCanReturn)
                             return Finish(trip, "未自动切回：输入框正在使用或原会话不可用");
 
                         if (!trip.StopAfterReturn && now < trip.End)
@@ -893,7 +1028,7 @@ namespace GeminiApprove
                         WindowView w = snapshot.Window(trip.Origin.Window);
                         if (w != null && w.Scope == trip.Origin && now <= _deadline)
                             return Finish(trip, "已切回原会话");
-                        if (now >= _deadline || (snapshot.Lost(trip.Origin) && snapshot.Lost(trip.Target)))
+                        if (now >= _deadline || (IsScopeLost(snapshot, trip.Origin) && IsScopeLost(snapshot, trip.Target)))
                         {
                             DeferNavigation(trip.Origin.Window, now);
                             return Finish(trip, "未确认切回原会话");
@@ -951,12 +1086,54 @@ namespace GeminiApprove
             return new Step();
         }
 
+        private void MuteConversation(string conversationId, bool sawHumanPrompt)
+        {
+            if (!IsRealConversationId(conversationId)) return;
+            MutedConversationState existing;
+            if (_mutedConversations.TryGetValue(conversationId, out existing))
+            {
+                bool nextHuman = existing.SawHumanPrompt || sawHumanPrompt;
+                if (existing.SawHumanPrompt != nextHuman)
+                {
+                    existing.SawHumanPrompt = nextHuman;
+                    _mutedDirty = true;
+                }
+                existing.AttentionAbsentSince = null;
+                existing.PromptAbsentWhileSelectedSince = null;
+            }
+            else
+            {
+                _mutedConversations[conversationId] = new MutedConversationState
+                {
+                    SawHumanPrompt = sawHumanPrompt,
+                    AttentionAbsentSince = null,
+                    PromptAbsentWhileSelectedSince = null
+                };
+                _mutedDirty = true;
+            }
+        }
+
+        private void UnmuteConversation(string conversationId)
+        {
+            if (string.IsNullOrEmpty(conversationId)) return;
+            if (_mutedConversations.Remove(conversationId))
+            {
+                _mutedDirty = true;
+            }
+        }
+
         private int RecordEmptyVisit(Scope target, double now)
         {
             int attemptCount;
             _emptyVisits.TryGetValue(target, out attemptCount);
-            double[] ladder = new[] { 30.0, 60.0, 120.0, Math.Max(120.0, _options.FollowIdleBackoff) };
-            double retry = ladder[Math.Min(attemptCount, ladder.Length - 1)];
+            double[] configured = (_options.EmptyVisitLadder != null && _options.EmptyVisitLadder.Length > 0)
+                ? _options.EmptyVisitLadder
+                : new[] { 120.0, 600.0, 1800.0 };
+            double retry = configured[Math.Min(attemptCount, configured.Length - 1)];
+            if (attemptCount >= configured.Length - 1)
+            {
+                retry = Math.Max(retry, _options.FollowIdleBackoff);
+            }
             _emptyVisits[target] = attemptCount + 1;
             _emptyVisitLastAt[target] = now;
             _followAfter[target] = now + retry;
@@ -969,6 +1146,7 @@ namespace GeminiApprove
             if (scope == null) return;
             _emptyVisits.Remove(scope);
             _emptyVisitLastAt.Remove(scope);
+            UnmuteConversation(scope.Conversation);
         }
 
         private void FinalizeActiveRunDuration(Scope scope, double now)
@@ -1036,14 +1214,61 @@ namespace GeminiApprove
             return new ContinueIntent(prompt, _options.ContinueMessage);
         }
 
+        private bool IsWindowRetained(int windowId, HashSet<int> currentlyPresent, double now)
+        {
+            if (currentlyPresent.Contains(windowId))
+            {
+                _windowMissingSince.Remove(windowId);
+                return true;
+            }
+            double missingAt;
+            if (!_windowMissingSince.TryGetValue(windowId, out missingAt))
+            {
+                _windowMissingSince[windowId] = now;
+                return true;
+            }
+            return now - missingAt < WindowCloseGraceSeconds;
+        }
+
         private void Maintain(Snapshot snapshot, double now)
         {
             if (snapshot.Windows == null) return;
-            var open = new HashSet<int>(snapshot.Windows.Select(w => w.Id));
+            var presentWindows = new HashSet<int>(snapshot.Windows.Select(w => w.Id));
+            foreach (int wid in presentWindows) _windowMissingSince.Remove(wid);
+
+            var allTrackedWindows = new HashSet<int>(presentWindows);
+            int? activeWid = ActiveWindowId;
+            if (activeWid.HasValue) allTrackedWindows.Add(activeWid.Value);
+            if (_trip != null)
+            {
+                allTrackedWindows.Add(_trip.Origin.Window);
+                allTrackedWindows.Add(_trip.Target.Window);
+            }
+            foreach (int k in _windowMissingSince.Keys) allTrackedWindows.Add(k);
+            foreach (int k in _navigationQuietUntil.Keys) allTrackedWindows.Add(k);
+            foreach (Scope k in _followAfter.Keys) allTrackedWindows.Add(k.Window);
+            foreach (Scope k in _followClearableAt.Keys) allTrackedWindows.Add(k.Window);
+            foreach (Scope k in _emptyVisitLastAt.Keys) allTrackedWindows.Add(k.Window);
+            foreach (Scope k in _emptyVisits.Keys) allTrackedWindows.Add(k.Window);
+            foreach (Scope k in _runningSince.Keys) allTrackedWindows.Add(k.Window);
+            foreach (Scope k in _inactiveSince.Keys) allTrackedWindows.Add(k.Window);
+            foreach (Scope k in _lastRunDuration.Keys) allTrackedWindows.Add(k.Window);
+            foreach (Scope k in _pendingCompletionChecks) allTrackedWindows.Add(k.Window);
+            foreach (Scope k in _continueAfter.Keys) allTrackedWindows.Add(k.Window);
+            foreach (Scope k in _consecutiveContinues.Keys) allTrackedWindows.Add(k.Window);
+            foreach (CardID k in _suppressed.Keys) allTrackedWindows.Add(k.Scope.Window);
+            foreach (ContinuePrompt k in _suppressedContinues.Keys) allTrackedWindows.Add(k.Scope.Window);
+
+            var open = new HashSet<int>();
+            foreach (int wid in allTrackedWindows)
+            {
+                if (IsWindowRetained(wid, presentWindows, now)) open.Add(wid);
+                else _windowMissingSince.Remove(wid);
+            }
 
             foreach (int k in _navigationQuietUntil.Keys.Where(k => !open.Contains(k) || now >= _navigationQuietUntil[k]).ToList())
                 _navigationQuietUntil.Remove(k);
-            double emptyExpiry = Math.Max(1200.0, _options.FollowIdleBackoff * 2.0);
+            double emptyExpiry = Math.Max(7200.0, _options.FollowIdleBackoff * 4.0);
             foreach (Scope k in _emptyVisitLastAt.Keys.Where(k => !open.Contains(k.Window) || now - _emptyVisitLastAt[k] > emptyExpiry).ToList())
             {
                 _emptyVisitLastAt.Remove(k);
@@ -1091,7 +1316,7 @@ namespace GeminiApprove
                 if (w.Rows == null) continue;
                 foreach (RowView row in w.Rows)
                 {
-                    if (row.Id != null && row.Id.StartsWith("route:", StringComparison.Ordinal)) continue;
+                    if (!IsRealConversationId(row.Id)) continue;
                     var scope = new Scope(w.Id, row.Id);
                     bool isSelected = string.Equals(w.Selection, row.Id, StringComparison.Ordinal);
                     bool active = row.InProgress || (isSelected && w.IsGenerating);
@@ -1101,6 +1326,7 @@ namespace GeminiApprove
                     }
                     if (active)
                     {
+                        UnmuteConversation(row.Id);
                         double activeStart;
                         if (!_runningSince.TryGetValue(scope, out activeStart))
                         {
@@ -1117,6 +1343,60 @@ namespace GeminiApprove
                     }
                     else
                     {
+                        MutedConversationState mutedState;
+                        if (_mutedConversations.TryGetValue(row.Id, out mutedState))
+                        {
+                            bool machineVisitingThisRow = _state != StateKind.Idle &&
+                                                          _trip != null && _trip.Target != null &&
+                                                          string.Equals(_trip.Target.Conversation, row.Id, StringComparison.Ordinal);
+                            if (isSelected)
+                            {
+                                mutedState.AttentionAbsentSince = null;
+                                if (w.HasHumanPrompt)
+                                {
+                                    if (!mutedState.SawHumanPrompt)
+                                    {
+                                        mutedState.SawHumanPrompt = true;
+                                        _mutedDirty = true;
+                                    }
+                                    mutedState.PromptAbsentWhileSelectedSince = null;
+                                }
+                                else if (!machineVisitingThisRow && w.Complete)
+                                {
+                                    if (w.Cards.Count > 0 || w.ContinuePrompt != null)
+                                    {
+                                        UnmuteConversation(row.Id);
+                                    }
+                                    else if (!mutedState.PromptAbsentWhileSelectedSince.HasValue)
+                                    {
+                                        mutedState.PromptAbsentWhileSelectedSince = now;
+                                    }
+                                    else if (now - mutedState.PromptAbsentWhileSelectedSince.Value >= MutedSelectedClearSeconds)
+                                    {
+                                        UnmuteConversation(row.Id);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                mutedState.PromptAbsentWhileSelectedSince = null;
+                                if (w.Complete && row.Actionable)
+                                {
+                                    if (!row.Attention)
+                                    {
+                                        if (!mutedState.AttentionAbsentSince.HasValue)
+                                            mutedState.AttentionAbsentSince = now;
+                                        else if (now - mutedState.AttentionAbsentSince.Value >= MutedAttentionClearSeconds)
+                                            UnmuteConversation(row.Id);
+                                    }
+                                    else
+                                    {
+                                        mutedState.AttentionAbsentSince = null;
+                                    }
+                                }
+                            }
+                        }
+
                         double startedAt;
                         if (!_runningSince.TryGetValue(scope, out startedAt))
                         {

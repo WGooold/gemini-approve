@@ -50,9 +50,15 @@ if (-not (Test-Path $CfgDst)) {
     if ($null -eq $autoProp -or $null -eq $autoProp.Value -or $autoProp.Value -isnot [PSCustomObject]) {
         $existingObj | Add-Member -Force -NotePropertyName 'autoContinue' -NotePropertyValue $defaultObj.autoContinue
         $cfgChanged = $true
-    } elseif ($null -eq $autoProp.Value.PSObject.Properties['completionConfirmSeconds']) {
-        $autoProp.Value | Add-Member -NotePropertyName 'completionConfirmSeconds' -NotePropertyValue $defaultObj.autoContinue.completionConfirmSeconds
-        $cfgChanged = $true
+    } else {
+        if ($null -eq $autoProp.Value.PSObject.Properties['completionConfirmSeconds']) {
+            $autoProp.Value | Add-Member -NotePropertyName 'completionConfirmSeconds' -NotePropertyValue $defaultObj.autoContinue.completionConfirmSeconds
+            $cfgChanged = $true
+        }
+        if ($autoProp.Value.checkOnComplete -eq $true -and $existingObj.switchBack -eq $false) {
+            $autoProp.Value.checkOnComplete = $false
+            $cfgChanged = $true
+        }
     }
 
     if ($cfgChanged) {
@@ -79,19 +85,34 @@ $Settings = New-ScheduledTaskSettingsSet `
 
 $Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 
-Register-ScheduledTask `
-    -TaskName $TaskName `
-    -Action $Action `
-    -Trigger $Trigger `
-    -Settings $Settings `
-    -Principal $Principal `
-    -Description 'Gemini Desktop (Windows) auto-approval and step-limit auto-continue daemon' `
-    -Force | Out-Null
+try {
+    Register-ScheduledTask `
+        -TaskName $TaskName `
+        -Action $Action `
+        -Trigger $Trigger `
+        -Settings $Settings `
+        -Principal $Principal `
+        -Description 'Gemini Desktop (Windows) auto-approval and step-limit auto-continue daemon' `
+        -Force -ErrorAction Stop | Out-Null
+} catch {
+    $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($null -eq $existingTask) {
+        Write-Warning "Could not register Scheduled Task ($($_.Exception.Message)); launching daemon directly."
+    }
+}
 
-Start-ScheduledTask -TaskName $TaskName
+try {
+    Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+} catch {
+    Start-Process -FilePath $DaemonExe -ArgumentList 'observe' -WorkingDirectory $InstallDir
+}
 Start-Sleep -Seconds 1
-
 $Running = Get-Process -Name 'gemini-approvew' -ErrorAction SilentlyContinue
+if (-not $Running) {
+    Start-Process -FilePath $DaemonExe -ArgumentList 'observe' -WorkingDirectory $InstallDir
+    Start-Sleep -Seconds 1
+    $Running = Get-Process -Name 'gemini-approvew' -ErrorAction SilentlyContinue
+}
 Write-Host ""
 Write-Host "Installed and started startup daemon: $TaskName"
 Write-Host "  Install dir: $InstallDir"

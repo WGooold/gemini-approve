@@ -42,8 +42,6 @@ namespace GeminiApprove
             "停止回答", "停止生成", "Stop response", "Stop generating"
         };
 
-        // Matches prompts like: 请回复 `@Orbis Workstation 继续` / 直接回一句「继续」 / reply `@Host continue`
-        // Note: excludes bracketed placeholders like [@MCP] used in documentation.
         private static readonly Regex ExplicitReplyContinueRegex = new Regex(
             @"(?:请|直接|只需)(?:再)?(?:回复|回一句|发送|输入)(?:一句)?[\s\""'“”「」『』`*]*(@[A-Za-z0-9_\-\.\u4e00-\u9fff ]{1,48}?[\s\""'“”「」『』`*]+)?继续(?:即可|就行|以继续|[""'”」』`*\s，,。！!：:]|$)",
             RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
@@ -52,14 +50,12 @@ namespace GeminiApprove
             @"\b(?:please\s+)(?:reply|say|type|send)(?:\s+with)?[\s\""'`*]+(@[A-Za-z0-9_\-\. ]{1,48}?[\s\""'`*]+)?continue\b",
             RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
-        // Strips quoted/code example literals (not preceded by 回复/发送/输入/reply/say/type/send) and meta-feature / negated clauses
-        // so technical discussions about gemini-approve or arbitrary loop limits never self-trigger.
         private static readonly Regex NonReplyQuotedLiteralRegex = new Regex(
             @"(?<!(?:回复|回一句|发送|输入|reply\s*|say\s*|type\s*|send\s*)[\s一句]*)(?:\""[^\""\r\n]{1,80}\""|“[^”\r\n]{1,80}”|「[^」\r\n]{1,80}」|『[^』\r\n]{1,80}』|`[^`\r\n]{1,80}`)",
             RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
         private static readonly Regex MetaFeatureMentionRegex = new Regex(
-            @"(?:(?:没发现|未发现|没有|并未|不会|是否|有没有|如果|若|当|防|避免)[^，。！？\r\n]{0,14}(?:步数|步骤|单轮|轮次|工具调用|调用)(?:上限|限制|触顶|过多))|(?:(?:步数|步骤|单轮|轮次|工具调用|调用)(?:上限|限制|触顶)(?:监测|检测|自动|功能|逻辑|规则|配置|词表|匹配|移植|代码|问题|提示|检查|判定|触发|误触|样本|耗时|阈值|时))",
+            @"(?:(?:没发现|未发现|没有|并未|不会|是否|有没有|如果|若|当|防|避免)[^，。！？\r\n]{0,14}(?:步数|步骤|单轮|轮次|工具调用|调用)(?:上限|限制|触顶|过多))|(?:(?:步数|步骤|单轮|轮次|工具调用|调用)(?:上限|限制|触顶)(?:监测|检测|自动|功能|逻辑|规则|配置|词表|匹配|移植|代码|问题|提示|检查|判定|触发|误触|样本|耗时|阈值|时))|(?:(?:已|曾|不会|并未|不要|不用|无需|避免|防止|误|自动)(?:误|自动|重复)?(?:回复|回一句|发送|输入)(?:一句)?[\s\""'“”「」『』`*]*继续[\s\""'“”「」『』`*]*)",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
         private static readonly Regex ContinuationCueRegex = new Regex(
@@ -85,10 +81,6 @@ namespace GeminiApprove
             return c == '“' || c == '”' || c == '「' || c == '」' || c == '『' || c == '』' || c == '"' || c == '\'';
         }
 
-        /// <summary>
-        /// Collapses artificial whitespace inserted when Chromium UIA splits inline
-        /// &lt;strong&gt; / &lt;code&gt; spans inside a Chinese sentence into separate Text nodes.
-        /// </summary>
         private static string CollapseCjkInlineBreaks(string text)
         {
             if (string.IsNullOrEmpty(text)) return "";
@@ -105,7 +97,6 @@ namespace GeminiApprove
                     char next = j < text.Length ? text[j] : '\0';
                     if (IsCjkOrQuote(prev) && IsCjkOrQuote(next))
                     {
-                        // Drop artificial break between CJK / quote spans
                     }
                     else if (sb.Length > 0 && prev != ' ')
                     {
@@ -135,11 +126,7 @@ namespace GeminiApprove
             string rawJoined = NormalizeTextForMatch(string.Join("\n", lines));
             if (string.IsNullOrWhiteSpace(rawJoined)) return false;
 
-            // Real step-limit stops always appear in the closing tail of the assistant turn.
-            // Inspecting the closing tail avoids false positives from earlier analytical paragraphs.
             string tailRaw = TailSlice(rawJoined.Trim(), 360);
-
-            // Remove quoted/backtick example literals (when not part of "回复 '继续'") and meta/negated clauses
             string sanitized = NonReplyQuotedLiteralRegex.Replace(tailRaw, " ");
             sanitized = MetaFeatureMentionRegex.Replace(sanitized, " ");
 
@@ -164,8 +151,6 @@ namespace GeminiApprove
                     string phrase = NormalizeTextForMatch(MatchPhrases[i]);
                     if (string.IsNullOrEmpty(phrase)) continue;
 
-                    // Bare limit nouns (e.g. "步数上限", "step limit") must co-occur with a continuation cue
-                    // in the closing tail so generic technical discussions about limits never self-trigger.
                     if (!hasContinuationCue && !ExplicitReplyPhraseKeywordRegex.IsMatch(phrase))
                         continue;
 
@@ -345,10 +330,8 @@ namespace GeminiApprove
                 foreach (string marker in markers)
                 {
                     if (string.IsNullOrEmpty(marker)) continue;
-                    // Exact match on a standalone badge text node
                     if (string.Equals(s, marker, StringComparison.Ordinal)) return true;
 
-                    // Quoted title followed by state fields (e.g. “任务”，进行中)
                     int closeIdx = -1;
                     if (s.StartsWith("“", StringComparison.Ordinal)) closeIdx = s.LastIndexOf('”');
                     else if (s.StartsWith("\"", StringComparison.Ordinal) && s.Length > 1) closeIdx = s.LastIndexOf('"');
@@ -366,7 +349,6 @@ namespace GeminiApprove
                         continue;
                     }
 
-                    // Delimited state field appended after separator
                     string[] parts = s.Split(new[] { '\n', '\r', ',', '，', '。', '·', '|' }, StringSplitOptions.RemoveEmptyEntries);
                     if (parts.Length > 1)
                     {
@@ -578,6 +560,7 @@ namespace GeminiApprove
         public string Id { get; set; }
         public bool Attention { get; set; }
         public bool Actionable { get; set; }
+        public bool Returnable { get; set; }
         public bool InProgress { get; set; }
     }
 
@@ -590,6 +573,7 @@ namespace GeminiApprove
         public List<RowView> Rows { get; set; }
         public List<CardView> Cards { get; set; }
         public bool IsGenerating { get; set; }
+        public bool HasHumanPrompt { get; set; }
         public ContinuePrompt ContinuePrompt { get; set; }
 
         public Scope Scope
@@ -606,7 +590,6 @@ namespace GeminiApprove
 
     public sealed class Snapshot
     {
-        // null means no authoritative window inventory; empty list means process has no windows.
         public List<WindowView> Windows { get; set; }
 
         public WindowView Window(int id)
@@ -728,10 +711,6 @@ namespace GeminiApprove
             return null;
         }
 
-        /// <summary>
-        /// Distinguishes actual sidebar drawer containers from root &lt;body&gt; state classes
-        /// such as "chat-app-side-nav-open" or "sidenav-mavatar-migration-enabled".
-        /// </summary>
         public static bool IsSidebarClassName(string cls)
         {
             if (string.IsNullOrEmpty(cls)) return false;
@@ -792,6 +771,46 @@ namespace GeminiApprove
             return cls.IndexOf("response-container", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        public static bool IsHumanQuestionClassName(string cls)
+        {
+            if (string.IsNullOrEmpty(cls)) return false;
+            return cls.IndexOf("ask-question", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("question-card", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("clarification", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("multi-choice", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("structured-question", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("user-question", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static bool IsTranscriptQuestionButtonLabel(string normalizedLabel)
+        {
+            if (string.IsNullOrEmpty(normalizedLabel)) return false;
+            string cleaned = AutoContinuePolicy.ButtonLabel(normalizedLabel);
+            return string.Equals(cleaned, "提交", StringComparison.Ordinal) ||
+                   string.Equals(cleaned, "跳过", StringComparison.Ordinal) ||
+                   string.Equals(cleaned, "下一步", StringComparison.Ordinal) ||
+                   string.Equals(cleaned, "上一步", StringComparison.Ordinal) ||
+                   string.Equals(cleaned, "确认选择", StringComparison.Ordinal) ||
+                   string.Equals(cleaned, "Submit", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(cleaned, "Skip", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(cleaned, "Next", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsChatHistoryClassName(string cls)
+        {
+            if (string.IsNullOrEmpty(cls)) return false;
+            return cls.IndexOf("chat-history", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                   cls.IndexOf("chatHistoryImmersive", StringComparison.OrdinalIgnoreCase) < 0 &&
+                   cls.IndexOf("chat-historyImmersive", StringComparison.OrdinalIgnoreCase) < 0;
+        }
+
+        public static bool IsComposerContainerClassName(string cls)
+        {
+            if (string.IsNullOrEmpty(cls)) return false;
+            return cls.IndexOf("text-input-field", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("input-area", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private static bool IsSidebarNode(InterfaceNode node)
         {
             if (node == null) return false;
@@ -808,6 +827,94 @@ namespace GeminiApprove
             return false;
         }
 
+        private static bool HasChatHistoryAncestor(List<InterfaceNode> ancestry)
+        {
+            for (int i = 0; i < ancestry.Count; i++)
+            {
+                if (IsChatHistoryClassName(ancestry[i].ClassName ?? "")) return true;
+            }
+            return false;
+        }
+
+        private static bool HasUserQueryAncestor(List<InterfaceNode> ancestry, InterfaceNode node)
+        {
+            if (node != null && IsUserQueryNode(node.AutomationId, node.ClassName)) return true;
+            for (int i = 0; i < ancestry.Count; i++)
+            {
+                if (IsUserQueryNode(ancestry[i].AutomationId, ancestry[i].ClassName)) return true;
+            }
+            return false;
+        }
+
+        private static bool ContainsHumanQuestionInNodeTree(InterfaceNode root, LabelPolicy policy, ref int checkboxCount)
+        {
+            if (root == null) return false;
+            string cls = root.ClassName ?? "";
+            if (IsThinkingClassName(cls) || IsVisuallyHiddenClassName(cls) || IsUserQueryNode(root.AutomationId, cls))
+                return false;
+
+            if (root.Actionable)
+            {
+                if (IsHumanQuestionClassName(cls)) return true;
+                if (string.Equals(root.ControlType, "Edit", StringComparison.Ordinal) ||
+                    string.Equals(root.ControlType, "RadioButton", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+                if (string.Equals(root.ControlType, "CheckBox", StringComparison.Ordinal))
+                {
+                    checkboxCount++;
+                    if (checkboxCount >= 2) return true;
+                }
+                if (string.Equals(root.ControlType, "Button", StringComparison.Ordinal))
+                {
+                    string lbl = LabelPolicy.NormalizeLabel(root.Name);
+                    bool isReject = !string.IsNullOrEmpty(lbl) && policy.IsRejectLabel(lbl);
+                    bool isAllow = !string.IsNullOrEmpty(lbl) && !isReject && policy.Allow.Contains(lbl);
+                    string[] texts = string.IsNullOrEmpty(root.Name) ? new string[0] : new[] { root.Name };
+                    bool isStop = policy.AutoContinue.IsStopButton(root.AutomationId, cls, texts);
+                    if (!isReject && !isAllow && !isStop && IsTranscriptQuestionButtonLabel(lbl))
+                        return true;
+                }
+            }
+            else if (IsHumanQuestionClassName(cls))
+            {
+                for (int i = 0; i < root.Children.Count; i++)
+                {
+                    if (ContainsHumanQuestionInNodeTree(root.Children[i], policy, ref checkboxCount))
+                        return true;
+                }
+                return false;
+            }
+
+            for (int i = 0; i < root.Children.Count; i++)
+            {
+                if (ContainsHumanQuestionInNodeTree(root.Children[i], policy, ref checkboxCount))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool HasHumanQuestionInLatestHistoryTurn(InterfaceNode chatHistory, LabelPolicy policy)
+        {
+            if (chatHistory == null || chatHistory.Children == null) return false;
+            int inspected = 0;
+            for (int i = chatHistory.Children.Count - 1; i >= 0 && inspected < 2; i--)
+            {
+                InterfaceNode child = chatHistory.Children[i];
+                if (IsVisuallyHiddenClassName(child.ClassName)) continue;
+                inspected++;
+                int cbCount = 0;
+                if (ContainsHumanQuestionInNodeTree(child, policy, ref cbCount)) return true;
+
+                bool isTurnBoundary = FindFirstAssistantMarkdown(child, 0, 6) != null ||
+                                      ContainsResponseContainer(child, 0, 4) ||
+                                      ContainsUserQuery(child, 0, 4);
+                if (isTurnBoundary) break;
+            }
+            return false;
+        }
+
         public static InterpretedWindow Interpret(InterfaceNode root, int windowId, bool complete, LabelPolicy policy)
         {
             var nodes = new Dictionary<int, InterfaceNode>();
@@ -816,6 +923,7 @@ namespace GeminiApprove
             var composers = new List<InterfaceNode>();
             var sendButtons = new List<InterfaceNode>();
             var stopButtons = new List<InterfaceNode>();
+            bool hasActiveUserQueryEdit = false;
             InterfaceNode chatHistoryNode = null;
 
             Action<InterfaceNode, List<InterfaceNode>> inspect = null;
@@ -824,15 +932,11 @@ namespace GeminiApprove
                 nodes[node.Key] = node;
                 bool inSidebar = IsNavigationAncestry(ancestry) || IsSidebarNode(node);
 
-                if (!inSidebar && chatHistoryNode == null &&
-                    !string.IsNullOrEmpty(node.ClassName) &&
-                    node.ClassName.IndexOf("chat-history", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                    node.ClassName.IndexOf("chat-historyImmersive", StringComparison.OrdinalIgnoreCase) < 0)
+                if (!inSidebar && chatHistoryNode == null && IsChatHistoryClassName(node.ClassName))
                 {
                     chatHistoryNode = node;
                 }
 
-                // 1. Sidebar conversation links: Hyperlink with https://gemini.google.com/app/<id>
                 if (string.Equals(node.ControlType, "Hyperlink", StringComparison.Ordinal))
                 {
                     bool isConv;
@@ -868,7 +972,8 @@ namespace GeminiApprove
                                 Id = routeKey,
                                 Attention = isConv && policy.NeedsAttention(badgeTexts),
                                 InProgress = isConv && policy.IsInProgress(badgeTexts),
-                                Actionable = node.Actionable
+                                Actionable = node.Actionable,
+                                Returnable = node.Actionable
                             },
                             Key = node.Key,
                             IsSelected = isActive
@@ -877,18 +982,26 @@ namespace GeminiApprove
                     }
                 }
 
-                // 2. Composer edit box
+                bool inChatHistory = !inSidebar && HasChatHistoryAncestor(ancestry);
+
                 if (!inSidebar && string.Equals(node.ControlType, "Edit", StringComparison.Ordinal))
                 {
-                    string cls = node.ClassName ?? "";
-                    if (cls.IndexOf("ql-editor", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        cls.IndexOf("textarea", StringComparison.OrdinalIgnoreCase) >= 0)
+                    if (inChatHistory)
                     {
-                        composers.Add(node);
+                        if (node.Actionable && HasUserQueryAncestor(ancestry, node))
+                            hasActiveUserQueryEdit = true;
+                    }
+                    else
+                    {
+                        string cls = node.ClassName ?? "";
+                        if (cls.IndexOf("ql-editor", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            cls.IndexOf("textarea", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            composers.Add(node);
+                        }
                     }
                 }
 
-                // 3. Buttons inside the chat/composer area (not sidebar, not window caption)
                 if (!inSidebar &&
                     string.Equals(node.ControlType, "Button", StringComparison.Ordinal) &&
                     !string.Equals(node.ClassName, "WinCaptionButton", StringComparison.Ordinal))
@@ -898,7 +1011,7 @@ namespace GeminiApprove
                     {
                         stopButtons.Add(node);
                     }
-                    else if (node.Actionable && policy.AutoContinue.IsSendButton(node.AutomationId, node.ClassName, btnTexts))
+                    else if (!inChatHistory && node.Actionable && policy.AutoContinue.IsSendButton(node.AutomationId, node.ClassName, btnTexts))
                     {
                         sendButtons.Add(node);
                     }
@@ -966,7 +1079,7 @@ namespace GeminiApprove
 
             InterfaceNode composer = composers.Count == 1 ? composers[0] : null;
             bool composerEmpty = false;
-            if (composer != null && !composer.Focused)
+            if (composer != null && !composer.Focused && !hasActiveUserQueryEdit)
             {
                 string cls = composer.ClassName ?? "";
                 if (cls.IndexOf("ql-editor", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -983,6 +1096,7 @@ namespace GeminiApprove
             var cards = new List<CardView>();
             var bindings = new Dictionary<CardID, ApprovalBinding>();
             bool uncertainControls = false;
+            bool hasHumanPrompt = false;
             ContinuePrompt continuePrompt = null;
             int? continueAnchorKey = null;
 
@@ -1091,17 +1205,22 @@ namespace GeminiApprove
                     else uncertainControls = true;
                 }
 
-                if (policy.AutoContinue.Enabled && !isGenerating && cards.Count == 0 &&
-                    composer != null && !currentSelection.StartsWith("route:", StringComparison.Ordinal) &&
+                if (!isGenerating && cards.Count == 0 &&
+                    !currentSelection.StartsWith("route:", StringComparison.Ordinal) &&
                     chatHistoryNode != null)
                 {
-                    int anchorKey;
-                    List<string> assistantLines = ExtractLatestAssistantReplyFromHistory(chatHistoryNode, policy, out anchorKey);
-                    if (assistantLines != null && assistantLines.Count > 0 &&
-                        policy.AutoContinue.MatchesContinuePrompt(assistantLines))
+                    hasHumanPrompt = HasHumanQuestionInLatestHistoryTurn(chatHistoryNode, policy);
+
+                    if (policy.AutoContinue.Enabled && !hasHumanPrompt && composer != null)
                     {
-                        continuePrompt = new ContinuePrompt(scope, assistantLines);
-                        continueAnchorKey = anchorKey;
+                        int anchorKey;
+                        List<string> assistantLines = ExtractLatestAssistantReplyFromHistory(chatHistoryNode, policy, out anchorKey);
+                        if (assistantLines != null && assistantLines.Count > 0 &&
+                            policy.AutoContinue.MatchesContinuePrompt(assistantLines))
+                        {
+                            continuePrompt = new ContinuePrompt(scope, assistantLines);
+                            continueAnchorKey = anchorKey;
+                        }
                     }
                 }
             }
@@ -1117,6 +1236,7 @@ namespace GeminiApprove
                     Rows = uniqueRows.Select(r => r.Row).ToList(),
                     Cards = cards,
                     IsGenerating = isGenerating,
+                    HasHumanPrompt = hasHumanPrompt,
                     ContinuePrompt = continuePrompt
                 },
                 ComposerKey = composer != null ? (int?)composer.Key : null,
@@ -1129,11 +1249,6 @@ namespace GeminiApprove
             return result;
         }
 
-        /// <summary>
-        /// Walks chat-history children from newest (bottom) to oldest (top).
-        /// Stops immediately if the newest turn is a user query without a subsequent assistant reply,
-        /// and excludes thinking-collapsible / visually-hidden screen-reader labels.
-        /// </summary>
         public static List<string> ExtractLatestAssistantReplyFromHistory(InterfaceNode chatHistory, LabelPolicy policy, out int anchorKey)
         {
             anchorKey = 0;
@@ -1144,7 +1259,6 @@ namespace GeminiApprove
                 InterfaceNode child = chatHistory.Children[i];
                 if (IsVisuallyHiddenClassName(child.ClassName)) continue;
 
-                // Search for assistant markdown panel vs user query inside this turn item
                 InterfaceNode mdNode = FindFirstAssistantMarkdown(child, 0, 6);
                 if (mdNode != null)
                 {
@@ -1155,13 +1269,11 @@ namespace GeminiApprove
 
                 if (ContainsResponseContainer(child, 0, 4))
                 {
-                    // Newest turn is an assistant response container whose markdown panel is empty
                     return null;
                 }
 
                 if (ContainsUserQuery(child, 0, 4))
                 {
-                    // Newest turn is a user query with no assistant reply below it
                     return null;
                 }
             }

@@ -37,6 +37,7 @@ namespace GeminiApprove
     public sealed class PersistedContinueStats
     {
         public List<double> samples { get; set; }
+        public List<string> mutedConversations { get; set; }
         public string updatedAt { get; set; }
     }
 
@@ -359,7 +360,6 @@ namespace GeminiApprove
         {
             try
             {
-                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
                 if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
             }
             catch { }
@@ -485,31 +485,46 @@ namespace GeminiApprove
             return null;
         }
 
-        private static List<double> LoadContinueStats(string path)
+        private static void LoadContinueStats(string path, out List<double> samples, out List<string> mutedConversations)
         {
-            var result = new List<double>();
-            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return result;
+            samples = new List<double>();
+            mutedConversations = new List<string>();
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
             try
             {
                 string json = File.ReadAllText(path, Encoding.UTF8);
                 var serializer = new JavaScriptSerializer();
                 PersistedContinueStats stats = serializer.Deserialize<PersistedContinueStats>(json);
-                if (stats != null && stats.samples != null)
+                if (stats != null)
                 {
-                    foreach (double s in stats.samples)
+                    if (stats.samples != null)
                     {
-                        if (!double.IsNaN(s) && !double.IsInfinity(s) && s > 0)
-                            result.Add(s);
+                        foreach (double s in stats.samples)
+                        {
+                            if (!double.IsNaN(s) && !double.IsInfinity(s) && s > 0)
+                                samples.Add(s);
+                        }
+                    }
+                    if (stats.mutedConversations != null)
+                    {
+                        foreach (string cid in stats.mutedConversations)
+                        {
+                            if (!string.IsNullOrWhiteSpace(cid))
+                            {
+                                string trimmed = cid.Trim();
+                                if (ApprovalMachine.IsRealConversationId(trimmed))
+                                    mutedConversations.Add(trimmed);
+                            }
+                        }
                     }
                 }
             }
             catch { }
-            return result;
         }
 
-        private static void SaveContinueStats(string path, List<double> samples, Logger logger)
+        private static bool SaveContinueStats(string path, List<double> samples, List<string> mutedConversations, Logger logger)
         {
-            if (string.IsNullOrEmpty(path)) return;
+            if (string.IsNullOrEmpty(path)) return true;
             try
             {
                 string dir = Path.GetDirectoryName(path);
@@ -517,30 +532,51 @@ namespace GeminiApprove
                 var payload = new PersistedContinueStats
                 {
                     samples = samples ?? new List<double>(),
+                    mutedConversations = mutedConversations ?? new List<string>(),
                     updatedAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture)
                 };
                 var serializer = new JavaScriptSerializer();
                 string json = serializer.Serialize(payload);
                 string tmp = path + ".tmp";
                 File.WriteAllText(tmp, json, new UTF8Encoding(false));
-                if (File.Exists(path)) File.Delete(path);
-                File.Move(tmp, path);
+                if (File.Exists(path))
+                {
+                    try
+                    {
+                        File.Replace(tmp, path, null, true);
+                    }
+                    catch
+                    {
+                        File.Copy(tmp, path, true);
+                        try { File.Delete(tmp); } catch { }
+                    }
+                }
+                else
+                {
+                    File.Move(tmp, path);
+                }
+                return true;
             }
             catch (Exception ex)
             {
                 if (logger != null) logger.Log("保存自动继续统计失败：" + ex.Message);
+                return false;
             }
         }
 
         private static void RunLoop(AppOptions options, Logger logger)
         {
-            List<double> initialSamples = LoadContinueStats(options.StatsPath);
-            var machine = new ApprovalMachine(options.Machine, initialSamples);
+            List<double> initialSamples;
+            List<string> initialMuted;
+            LoadContinueStats(options.StatsPath, out initialSamples, out initialMuted);
+            var machine = new ApprovalMachine(options.Machine, initialSamples, initialMuted);
             UiaSession session = null;
             string lastStatus = "";
             string lastSummary = null;
             double lastSummaryAt = 0;
             bool stopping = false;
+            bool pendingStatsSave = false;
+            double? windowsMissingSince = null;
             var wakeEvent = new AutoResetEvent(false);
 
             Console.CancelKeyPress += (s, e) =>
@@ -575,8 +611,6 @@ namespace GeminiApprove
                         Thread.Sleep(Math.Min(50, Math.Max(10, (int)(rem * 1000))));
                     }
                     if (stopping) break;
-                    // Drain stale UIA notifications emitted before this snapshot starts;
-                    // any UIA notification arriving during/after TakeSnapshot remains signaled.
                     wakeEvent.Reset();
                 }
 
@@ -585,6 +619,25 @@ namespace GeminiApprove
 
                 if (pids.Count == 0 || windows.Count == 0)
                 {
+                    double missingNow = Uptime();
+                    if (pids.Count > 0 && session != null)
+                    {
+                        if (!windowsMissingSince.HasValue) windowsMissingSince = missingNow;
+                        if (missingNow - windowsMissingSince.Value < ApprovalMachine.WindowCloseGraceSeconds)
+                        {
+                            Step graceStep = machine.Tick(new Snapshot { Windows = new List<WindowView>() }, missingNow, options.NextDelay());
+                            if (!string.IsNullOrEmpty(graceStep.Message)) logger.Log(graceStep.Message);
+                            if (graceStep.RecordedContinueRun.HasValue || graceStep.MutedConversationsChanged)
+                                pendingStatsSave = true;
+                            if (pendingStatsSave && SaveContinueStats(options.StatsPath, machine.ContinueTimingSamples, machine.MutedConversations, logger))
+                                pendingStatsSave = false;
+                            if (graceStep.Done) break;
+                            wakeEvent.WaitOne(500);
+                            continue;
+                        }
+                    }
+
+                    windowsMissingSince = null;
                     if (session != null)
                     {
                         session.Dispose();
@@ -599,6 +652,8 @@ namespace GeminiApprove
                     wakeEvent.WaitOne(2000);
                     continue;
                 }
+
+                windowsMissingSince = null;
 
                 string pidKey = string.Join(",", windows.Select(w =>
                 {
@@ -660,12 +715,20 @@ namespace GeminiApprove
 
                 Step step = machine.Tick(snapshot, now, options.NextDelay());
                 if (!string.IsNullOrEmpty(step.Message)) logger.Log(step.Message);
-                if (step.RecordedContinueRun.HasValue)
+                if (step.RecordedContinueRun.HasValue || step.MutedConversationsChanged)
                 {
-                    SaveContinueStats(options.StatsPath, machine.ContinueTimingSamples, logger);
-                    logger.Log("已记录单轮上限耗时 " + (int)step.RecordedContinueRun.Value + "s（样本=" +
-                               machine.ContinueTimingSamples.Count + "，当前切屏阈值=" +
-                               (int)machine.EffectiveMinRunSeconds + "s）");
+                    pendingStatsSave = true;
+                    if (step.RecordedContinueRun.HasValue)
+                    {
+                        logger.Log("已记录单轮上限耗时 " + (int)step.RecordedContinueRun.Value + "s（样本=" +
+                                   machine.ContinueTimingSamples.Count + "，当前切屏阈值=" +
+                                   (int)machine.EffectiveMinRunSeconds + "s）");
+                    }
+                }
+                if (pendingStatsSave)
+                {
+                    if (SaveContinueStats(options.StatsPath, machine.ContinueTimingSamples, machine.MutedConversations, logger))
+                        pendingStatsSave = false;
                 }
                 if (options.Verbose && step.Timings.Count > 0)
                 {
@@ -705,6 +768,10 @@ namespace GeminiApprove
                 wakeEvent.WaitOne(waitMs);
             }
 
+            if (pendingStatsSave)
+            {
+                SaveContinueStats(options.StatsPath, machine.ContinueTimingSamples, machine.MutedConversations, logger);
+            }
             if (session != null) session.Dispose();
             wakeEvent.Dispose();
         }
