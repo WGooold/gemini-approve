@@ -39,7 +39,7 @@ namespace GeminiApprove
 
         public List<string> StopButtonLabels = new List<string>
         {
-            "停止回答", "停止生成", "Stop response", "Stop generating"
+            "停止回答", "停止生成", "Stop response", "Stop generating", "Stop"
         };
 
         private static readonly Regex ExplicitReplyContinueRegex = new Regex(
@@ -230,7 +230,7 @@ namespace GeminiApprove
         public List<string> Allow = new List<string>
         {
             "允许", "允许一次", "在此对话中允许", "允许在此对话中使用", "始终允许",
-            "Allow", "Allow once", "Allow for this chat", "Always allow"
+            "Allow", "Allow once", "Allow for this chat", "Allow in this chat", "Allow for this session", "Always allow"
         };
 
         public List<string> Deny = new List<string>
@@ -241,7 +241,7 @@ namespace GeminiApprove
 
         public List<string> Prefer = new List<string>
         {
-            "在此对话中允许", "允许在此对话中使用", "Allow for this chat",
+            "在此对话中允许", "允许在此对话中使用", "Allow for this chat", "Allow in this chat", "Allow for this session",
             "始终允许", "Always allow",
             "允许一次", "Allow once",
             "允许", "Allow"
@@ -793,7 +793,9 @@ namespace GeminiApprove
                    string.Equals(cleaned, "确认选择", StringComparison.Ordinal) ||
                    string.Equals(cleaned, "Submit", StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(cleaned, "Skip", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(cleaned, "Next", StringComparison.OrdinalIgnoreCase);
+                   string.Equals(cleaned, "Next", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(cleaned, "Previous", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(cleaned, "Confirm", StringComparison.OrdinalIgnoreCase);
         }
 
         public static bool IsChatHistoryClassName(string cls)
