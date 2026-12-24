@@ -61,7 +61,9 @@ namespace GeminiApprove
                 Tuple.Create<string, Action>("auto-continue schedules, verifies, respects cooldown and guards", AutoContinueFlow),
                 Tuple.Create<string, Action>("Electron UIA chat-history detects real step-limit prompts & excludes thinking/user/normal text", AutoContinueElectronParsing),
                 Tuple.Create<string, Action>("background attention badge follow dispatches auto-continue and switches back", BackgroundAttentionAutoContinueFlow),
-                Tuple.Create<string, Action>("completion check follows finished long background task once", CompletionCheckFollowFlow),
+                Tuple.Create<string, Action>("completion check follows finished long background task once & resists spinner dropouts", CompletionCheckFollowFlow),
+                Tuple.Create<string, Action>("switchBack=false preserves empty-visit backoff ladder & restores origin on false alarms", EmptyVisitBackoffAndFalseAlarmReturn),
+                Tuple.Create<string, Action>("spinner pixel tracker resists 45ms bursts, selection bg tint shifts, and unbounded hover", SpinnerPixelTrackerSimulation),
                 Tuple.Create<string, Action>("adaptive minRunSeconds uses bounded sliding-window median", AdaptiveMinRunThreshold)
             };
 
@@ -359,6 +361,19 @@ namespace GeminiApprove
             };
             Check(!policy.AutoContinue.MatchesContinuePrompt(metaReportLines),
                 "technical report quoting step-limit keywords must never self-trigger");
+
+            // Case G: Diagnostic discussion asking user about checkOnComplete / "没发现步数上限时" -> MUST NOT self-trigger!
+            var diagnosticQuestionLines = new List<string>
+            {
+                "checkOnComplete 的设计初衷是“后台长任务结束后偷瞄一眼有没有卡在步数上限，没有就立刻切回原会话”。",
+                "要不要我现在按这三点修改代码并热重启 gemini-approve？（另外针对第 3 点：你是希望 checkOnComplete 没发现步数上限时自动切回原页面，还是干脆关掉“结束后盲切检查”？）"
+            };
+            Check(!policy.AutoContinue.MatchesContinuePrompt(diagnosticQuestionLines),
+                "diagnostic question mentioning '没发现步数上限时' must never self-trigger");
+
+            // Case H: Generic engineering sentence mentioning bare '步数上限' without continuation ask -> MUST NOT trigger
+            Check(!policy.AutoContinue.MatchesContinuePrompt(new List<string> { "该求解器的最大迭代步数上限默认设为 1000 步。" }),
+                "bare limit noun without continuation cue must not trigger");
         }
 
         private static void BackgroundAttentionAutoContinueFlow()
@@ -416,33 +431,270 @@ namespace GeminiApprove
                 SwitchBack = true,
                 AutoContinue = true,
                 CheckOnComplete = true,
+                CompletionConfirmSeconds = 4.5,
                 ContinueMinRunSeconds = 180.0,
                 ContinueCooldown = 5.0
             });
 
             Check(m.Tick(Snap(MakeWindow(targetInProgress: false)), 0.0, d).Action == null, "idle at startup does not switch");
 
-            // Short 60s run (< 180s) is skipped
+            // Short 60s run (< 180s) is skipped even after debounce confirm window
             m.Tick(Snap(MakeWindow(targetInProgress: true)), 10.0, d);
             m.Tick(Snap(MakeWindow(targetInProgress: false)), 70.0, d);
-            Check(m.Tick(Snap(MakeWindow(targetInProgress: false)), 71.0, d).Action == null, "short run under minRunSeconds is skipped");
+            m.Tick(Snap(MakeWindow(targetInProgress: false)), 75.0, d);
+            Check(m.Tick(Snap(MakeWindow(targetInProgress: false)), 76.0, d).Action == null, "short run under minRunSeconds is skipped");
 
-            // Long 220s run (>= 180s) finishes without attention badge -> triggers one-shot completion check
+            // Long run starts at t=100; transient spinner dropouts (< 4.5s), offscreen rows, and incomplete snapshots MUST NOT trigger
             m.Tick(Snap(MakeWindow(targetInProgress: true)), 100.0, d);
+            m.Tick(Snap(MakeWindow(targetInProgress: false)), 290.0, d); // 190s elapsed, 1-frame dropout starts
+            Check(m.Tick(Snap(MakeWindow(targetInProgress: false)), 293.0, d).Action == null, "3.0s spinner dropout within 4.5s debounce does not switch");
+            m.Tick(Snap(MakeWindow(targetInProgress: true)), 293.5, d);  // spinner recovers!
+
+            // Offscreen row (user scrolled sidebar) or PrintWindow glitch (Complete=false) must reset _inactiveSince
+            // so returning into view for 1 frame before spinner diff locks in does NOT immediately fire completion check!
+            m.Tick(Snap(MakeWindow(targetInProgress: false)), 299.0, d); // starts _inactiveSince=299
+            WindowView offscreenWin = MakeWindow(targetInProgress: false);
+            offscreenWin.Rows[1].Actionable = false;
+            m.Tick(Snap(offscreenWin), 300.0, d); // clears _inactiveSince!
+            m.Tick(Snap(offscreenWin), 310.0, d);
+            Check(m.Tick(Snap(MakeWindow(targetInProgress: false)), 311.0, d).Action == null,
+                "single observable inactive frame after 10s offscreen must restart 4.5s debounce");
+            WindowView incompleteWin = MakeWindow(targetInProgress: false);
+            incompleteWin.Complete = false;
+            m.Tick(Snap(incompleteWin), 315.0, d);
+            Check(m.Tick(Snap(MakeWindow(targetInProgress: true)), 318.0, d).Action == null, "offscreen/incomplete snapshots preserve active run");
+
+            // Genuine completion at t=320.0 (220s elapsed from original t=100.0!) sustained >= 4.5s -> triggers one-shot completion check
             m.Tick(Snap(MakeWindow(targetInProgress: false)), 320.0, d);
-            Step nav = m.Tick(Snap(MakeWindow(targetInProgress: false)), 320.5, d);
+            Check(m.Tick(Snap(MakeWindow(targetInProgress: false)), 324.0, d).Action == null, "still inside 4.5s completion confirm window");
+            m.Tick(Snap(MakeWindow(targetInProgress: false)), 324.6, d);
+            Step nav = m.Tick(Snap(MakeWindow(targetInProgress: false)), 325.1, d);
             Check(nav.Action != null && nav.Action.Kind == ActionKind.Navigate &&
                   nav.Action.Navigation.CompletionCheck && nav.Action.Navigation.To == TargetConv,
-                "switches to background task after long inProgress -> idle transition");
+                "switches to background task after sustained inProgress -> idle transition");
 
-            // Arrives, sees step-limit prompt, sends continue, verifies, returns
-            m.Tick(Snap(MakeWindow(selected: TargetConv, continuePrompt: prompt)), 321.0, d);
-            Step send = m.Tick(Snap(MakeWindow(selected: TargetConv, continuePrompt: prompt)), 321.6, d);
+            // Arrives, sees step-limit prompt, sends continue, verifies, and records exact 220s pre-debounce run duration
+            m.Tick(Snap(MakeWindow(selected: TargetConv, continuePrompt: prompt)), 325.6, d);
+            Step send = m.Tick(Snap(MakeWindow(selected: TargetConv, continuePrompt: prompt)), 326.2, d);
             Check(send.Action != null && send.Action.Kind == ActionKind.SendContinue, "sends continue on finished background task");
-            m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: true, isGenerating: true)), 321.8, d);
-            Step conf = m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: true, isGenerating: true)), 322.2, d);
+            m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: true, isGenerating: true)), 326.4, d);
+            Step conf = m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: true, isGenerating: true)), 326.8, d);
             Check(conf.RecordedContinueRun.HasValue && Math.Abs(conf.RecordedContinueRun.Value - 220.0) < 0.01,
-                "records actual run duration on confirmed continue");
+                "records actual 220s run duration (excluding 4.5s debounce) on confirmed continue");
+
+            // Follow-up normal completion (no step limit) followed by a new 45s step-limit run records 45s, not stale prior duration
+            m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: true, isGenerating: true)), 340.0, d);
+            m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: false, isGenerating: false)), 370.0, d);
+            m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: false, isGenerating: false)), 375.0, d); // normal finish records 43.6s
+            m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: true, isGenerating: true)), 380.0, d);   // new run starts
+            m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: true, isGenerating: true)), 386.0, d);   // >5s clears unconsumed old record
+            var promptNext = new ContinuePrompt(targetScope, new List<string> { "再次触及单轮工具步数上限，请回复继续" });
+            m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: false, isGenerating: false, continuePrompt: promptNext)), 455.0, d);
+            Step sendNext = m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: false, isGenerating: false, continuePrompt: promptNext)), 455.6, d);
+            Check(sendNext.Action != null && sendNext.Action.Kind == ActionKind.SendContinue, "dispatches continue on new turn");
+            m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: true, isGenerating: true)), 455.8, d);
+            Step confNext = m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: true, isGenerating: true)), 456.2, d);
+            Check(confNext.RecordedContinueRun.HasValue && Math.Abs(confNext.RecordedContinueRun.Value - 75.0) < 0.01,
+                "records fresh 75s run duration rather than stale unconsumed prior turn");
+        }
+
+        private static void EmptyVisitBackoffAndFalseAlarmReturn()
+        {
+            var d = new Delay { Press = 0.4, Navigation = 0.4, SendContinue = 0.5 };
+            var m = new ApprovalMachine(new MachineOptions
+            {
+                Follow = true,
+                SwitchBack = false,
+                FollowCooldown = 120.0,
+                FollowIdleBackoff = 600.0,
+                AutoContinue = true,
+                CheckOnComplete = true,
+                CompletionConfirmSeconds = 4.5,
+                ContinueMinRunSeconds = 180.0
+            });
+
+            // 1. False-alarm blue dot on auto-approved generating background task (switchBack=false):
+            //    Must fast-exit within ~1.5s, log 30s backoff, AND return to SourceConv instead of stranding user!
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: true)), 0.0, d);
+            Step nav1 = m.Tick(Snap(MakeWindow(selected: SourceConv, attention: true)), 0.5, d);
+            Check(nav1.Action != null && nav1.Action.Kind == ActionKind.Navigate && nav1.Action.Navigation.To == TargetConv,
+                "follows attention badge");
+
+            m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: true)), 1.0, d);
+            Step empty1 = m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: true)), 3.5, d);
+            Check(empty1.Message != null && empty1.Message.Contains("30 秒后再看"),
+                "fast-exits generating false alarm with 30s first ladder step");
+            Step ret1 = m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: true)), 4.0, d);
+            Check(ret1.Action != null && ret1.Action.Kind == ActionKind.Navigate &&
+                  ret1.Action.Navigation.Returning && ret1.Action.Navigation.To == SourceConv,
+                "switchBack=false still restores Origin when visit was a false alarm (!SawCard)");
+            Step back1 = m.Tick(Snap(MakeWindow(selected: SourceConv, attention: false)), 4.4, d);
+            Check(back1.Message == "已切回原会话", "confirms return to Origin");
+
+            // 2. Gemini cleared unread blue dot (!attention) when TargetConv was opened;
+            //    Maintain() MUST NOT clear cooldown or reset empty-visit ladder!
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: false)), 10.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: true)), 15.0, d);
+            Check(m.Tick(Snap(MakeWindow(selected: SourceConv, attention: true)), 15.6, d).Action == null,
+                "cleared unread dot does not wipe 30s empty-visit cooldown");
+
+            // 3. After 30s cooldown expires, next false-alarm escalates to 60s (not reset to 30s!)
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: true)), 35.0, d);
+            Step nav2 = m.Tick(Snap(MakeWindow(selected: SourceConv, attention: true)), 35.5, d);
+            Check(nav2.Action != null && nav2.Action.Kind == ActionKind.Navigate && nav2.Action.Navigation.To == TargetConv,
+                "re-checks after 30s ladder step expires");
+            m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: true)), 36.0, d);
+            Step empty2 = m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: true)), 38.5, d);
+            Check(empty2.Message != null && empty2.Message.Contains("60 秒后再看"),
+                "escalates backoff ladder to 60s instead of resetting to 30s");
+            m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: true)), 39.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: false)), 39.4, d);
+
+            // 4. After 60s expires, user manually clicks back during Visiting -> still records 120s backoff!
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: true)), 100.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: true)), 100.5, d);
+            m.Tick(Snap(MakeWindow(selected: TargetConv)), 101.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: false)), 101.5, d); // user manually clicked back!
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: true)), 112.0, d);
+            Check(m.Tick(Snap(MakeWindow(selected: SourceConv, attention: true)), 112.6, d).Action == null,
+                "manual user switch-back during empty visit still enforces 120s backoff");
+
+            // 5. Real confirmation card with switchBack=false MUST stay on TargetConv (no switch back!)
+            CardView realCard = MakeCard("Execute tool", conv: TargetConv);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: true)), 230.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: true)), 230.5, d);
+            m.Tick(Snap(MakeWindow(selected: TargetConv, cards: new List<CardView> { realCard })), 231.0, d);
+            Step press = m.Tick(Snap(MakeWindow(selected: TargetConv, cards: new List<CardView> { realCard })), 231.5, d);
+            Check(press.Action != null && press.Action.Kind == ActionKind.Press, "presses real card");
+            m.Tick(Snap(MakeWindow(selected: TargetConv)), 231.7, d);
+            Step pressDone = m.Tick(Snap(MakeWindow(selected: TargetConv)), 232.1, d);
+            Check(pressDone.Message != null && pressDone.Message.Contains("已确认卡片消失"), "confirms card gone");
+            Step afterReal = m.Tick(Snap(MakeWindow(selected: TargetConv)), 233.5, d);
+            Check(afterReal.Action == null && m.Idle, "switchBack=false stays on TargetConv when a real card was handled");
+
+            // 6. Completion check that finds no step-limit prompt ALSO returns to Origin even when switchBack=false
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: true)), 300.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false)), 500.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false)), 504.6, d);
+            Step compNav = m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false)), 505.1, d);
+            Check(compNav.Action != null && compNav.Action.Navigation.CompletionCheck, "starts completion check");
+            m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: false)), 505.5, d);
+            Step compDone = m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: false)), 509.1, d);
+            Check(compDone.Message == "刚结束的会话无需继续，准备切回", "logs completion check return");
+            Step compRet = m.Tick(Snap(MakeWindow(selected: TargetConv, targetInProgress: false)), 509.6, d);
+            Check(compRet.Action != null && compRet.Action.Kind == ActionKind.Navigate && compRet.Action.Navigation.Returning,
+                "completion check with no step-limit prompt switches back to Origin even when switchBack=false");
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false)), 510.0, d);
+
+            // 7. Approval pause (InProgress -> Attention -> InProgress) must NOT wipe _runningSince after 4.5s!
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: true)), 600.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: true, targetInProgress: false)), 730.0, d); // paused at 130s
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: true, targetInProgress: false)), 750.0, d); // paused for 20s (>4.5s)
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: false, targetInProgress: true)), 751.0, d); // resumed!
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false)), 800.0, d); // finished at 200s total (>= 180s)
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false)), 804.6, d);
+            Step postPauseComp = m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false)), 805.1, d);
+            Check(postPauseComp.Action != null && postPauseComp.Action.Navigation.CompletionCheck,
+                "run timer survives mid-run approval pause (Attention=true) without fragmenting below minRunSeconds");
+        }
+
+        private static byte[] RenderSyntheticPatch(int w, int h, byte bgR, byte bgG, byte bgB, string iconKind, double angleDeg)
+        {
+            byte[] buf = new byte[w * h * 4];
+            double cx = w * 0.5, cy = h * 0.5;
+            double radOffset = angleDeg * Math.PI / 180.0;
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 0; x < w; x++)
+                {
+                    int off = (y * w + x) * 4;
+                    byte r = bgR, g = bgG, b = bgB;
+                    double dx = x - cx, dy = y - cy;
+                    double dist = Math.Sqrt(dx * dx + dy * dy);
+
+                    if (iconKind == "spinner")
+                    {
+                        if (dist >= 7.2 && dist <= 10.2)
+                        {
+                            double ang = Math.Atan2(dy, dx) - radOffset;
+                            while (ang < 0) ang += 2 * Math.PI;
+                            while (ang >= 2 * Math.PI) ang -= 2 * Math.PI;
+                            if (ang <= 1.45 * Math.PI)
+                            {
+                                r = g = b = 140;
+                            }
+                        }
+                    }
+                    else if (iconKind == "pin" || iconKind == "dots")
+                    {
+                        if (Math.Abs(dx) <= 2.5 && Math.Abs(dy) <= 8.0)
+                        {
+                            r = g = b = 135;
+                        }
+                    }
+                    else if (iconKind == "blue_dot")
+                    {
+                        if (dist <= 4.5)
+                        {
+                            r = 49; g = 134; b = 255;
+                        }
+                    }
+
+                    buf[off] = b;
+                    buf[off + 1] = g;
+                    buf[off + 2] = r;
+                    buf[off + 3] = 255;
+                }
+            }
+            return buf;
+        }
+
+        private static void SpinnerPixelTrackerSimulation()
+        {
+            int pw = 50, ph = 40, rh = 48, stride = pw * 4;
+            var state = new UiaSession.RowPatchState();
+            bool att, prog;
+
+            // 1. Rapid 45ms UIAObserver streaming bursts over 20 seconds (445 frames, 1.5s spinner period):
+            //    Previously suffered "boiling frog" decay at 6.5s; must now stay continuously InProgress!
+            for (int step = 0; step <= 445; step++)
+            {
+                double t = step * 0.045;
+                double angle = (t / 1.5) * 360.0;
+                byte[] frame = RenderSyntheticPatch(pw, ph, 255, 255, 255, "spinner", angle);
+                UiaSession.EvaluatePatchBuffer(frame, stride, pw, ph, rh, state, false, false, t, out att, out prog);
+                Check(!att, "spinner never triggers attention");
+                if (t >= 0.40)
+                {
+                    Check(prog, "spinner stays continuously InProgress across 20s of 45ms bursts (failed at t=" + t + ")");
+                }
+            }
+
+            // 2. Selection highlight switch (inactive white 255,255,255 <-> active 242,240,240) on a STATIC pin icon:
+            //    Must NEVER trigger false InProgress!
+            var pinState = new UiaSession.RowPatchState();
+            byte[] pinWhite = RenderSyntheticPatch(pw, ph, 255, 255, 255, "pin", 0);
+            byte[] pinSelected = RenderSyntheticPatch(pw, ph, 242, 240, 240, "pin", 0);
+            UiaSession.EvaluatePatchBuffer(pinWhite, stride, pw, ph, rh, pinState, false, false, 1.0, out att, out prog);
+            Check(!prog, "static pin frame 1 not inProgress");
+            UiaSession.EvaluatePatchBuffer(pinSelected, stride, pw, ph, rh, pinState, true, false, 2.0, out att, out prog);
+            Check(!prog, "selection bg shift white->active on static pin must NOT false-trigger inProgress");
+            UiaSession.EvaluatePatchBuffer(pinWhite, stride, pw, ph, rh, pinState, false, false, 3.0, out att, out prog);
+            Check(!prog, "selection bg shift active->white on static pin must NOT false-trigger inProgress");
+
+            // 3. Hover grace holds active spinner briefly (<15s) but caps extension so parked cursor eventually expires
+            byte[] hoverDots = RenderSyntheticPatch(pw, ph, 238, 238, 238, "dots", 0);
+            UiaSession.EvaluatePatchBuffer(hoverDots, stride, pw, ph, rh, state, false, true, 22.0, out att, out prog);
+            Check(prog, "short cursor hover preserves active spinner state");
+            UiaSession.EvaluatePatchBuffer(hoverDots, stride, pw, ph, rh, state, false, true, 30.0, out att, out prog);
+            Check(prog, "10s hover still within 15s cap from last real motion at t=20s");
+            UiaSession.EvaluatePatchBuffer(hoverDots, stride, pw, ph, rh, state, false, true, 36.0, out att, out prog);
+            Check(!prog, "parked cursor beyond 15s cap expires cleanly instead of holding InProgress forever");
+
+            // 4. Blue attention dot immediately reports Attention=true, InProgress=false
+            byte[] blueDot = RenderSyntheticPatch(pw, ph, 255, 255, 255, "blue_dot", 0);
+            UiaSession.EvaluatePatchBuffer(blueDot, stride, pw, ph, rh, state, false, false, 37.0, out att, out prog);
+            Check(att && !prog, "blue dot sets Attention=true and InProgress=false");
         }
 
         private static void AdaptiveMinRunThreshold()

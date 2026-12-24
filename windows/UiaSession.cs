@@ -37,14 +37,19 @@ namespace GeminiApprove
             public uint dwTime;
         }
 
-        private sealed class RowPatchState
+        public sealed class RowPatchState
         {
             public int Width;
             public int Height;
-            public double RowTop;
-            public bool CursorHovered;
-            public byte[] Pixels;
+            public bool IsSelected;
+            public int BgR;
+            public int BgG;
+            public int BgB;
+            public byte[] ReferencePixels;
+            public double ReferenceAt;
+            public double LastRealMotionAt;
             public double MotionActiveUntil;
+            public bool WasInProgress;
         }
 
         [DllImport("user32.dll")]
@@ -437,12 +442,12 @@ namespace GeminiApprove
 
             if (pixelCandidates.Count > 0)
             {
+                double nowSec = SpinnerClock.Elapsed.TotalSeconds;
                 WinRect winRect;
                 if (TryCaptureWindowBitmap(new IntPtr(hwnd), out winRect))
                 {
                     WinPoint cursorPt;
                     bool hasCursor = GetCursorPos(out cursorPt);
-                    double nowSec = SpinnerClock.Elapsed.TotalSeconds;
 
                     for (int i = 0; i < pixelCandidates.Count; i++)
                     {
@@ -454,7 +459,7 @@ namespace GeminiApprove
                         bool hasAttention;
                         bool hasSpinner;
                         string stateKey = hwnd.ToString() + ":" + sr.View.Id;
-                        AnalyzeTrailingRowPatch(_captureBitmap, winRect, sr.Bounds, stateKey, hovered, nowSec,
+                        AnalyzeTrailingRowPatch(_captureBitmap, winRect, sr.Bounds, stateKey, sr.IsActive, hovered, nowSec,
                             out hasAttention, out hasSpinner);
 
                         if (!sr.IsActive && hasAttention)
@@ -462,6 +467,19 @@ namespace GeminiApprove
                             sr.View.Attention = true;
                         }
                         if (hasSpinner && !sr.View.Attention)
+                        {
+                            sr.View.InProgress = true;
+                        }
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < pixelCandidates.Count; i++)
+                    {
+                        ScannedRow sr = pixelCandidates[i];
+                        RowPatchState prev;
+                        if (_rowPatchStates.TryGetValue(hwnd.ToString() + ":" + sr.View.Id, out prev) &&
+                            prev.WasInProgress && nowSec <= prev.MotionActiveUntil && !sr.View.Attention)
                         {
                             sr.View.InProgress = true;
                         }
@@ -1089,6 +1107,7 @@ namespace GeminiApprove
             WinRect winRect,
             System.Windows.Rect rowBounds,
             string stateKey,
+            bool isSelected,
             bool cursorHovered,
             double nowSec,
             out bool hasAttention,
@@ -1146,6 +1165,51 @@ namespace GeminiApprove
                 }
             }
 
+            RowPatchState prev;
+            if (!_rowPatchStates.TryGetValue(stateKey, out prev))
+            {
+                if (_rowPatchStates.Count > 128)
+                {
+                    var staleKeys = _rowPatchStates
+                        .Where(kv => (!kv.Value.WasInProgress || nowSec > kv.Value.MotionActiveUntil) &&
+                                     nowSec - kv.Value.ReferenceAt > 120.0)
+                        .Select(kv => kv.Key)
+                        .ToList();
+                    foreach (string sk in staleKeys) _rowPatchStates.Remove(sk);
+                    if (_rowPatchStates.Count > 256)
+                    {
+                        var inactiveKeys = _rowPatchStates
+                            .Where(kv => !kv.Value.WasInProgress || nowSec > kv.Value.MotionActiveUntil)
+                            .Select(kv => kv.Key)
+                            .ToList();
+                        foreach (string ik in inactiveKeys) _rowPatchStates.Remove(ik);
+                    }
+                }
+                prev = new RowPatchState();
+                _rowPatchStates[stateKey] = prev;
+            }
+
+            EvaluatePatchBuffer(_patchBuffer, stride, patchW, patchH, rh, prev, isSelected, cursorHovered, nowSec,
+                out hasAttention, out hasInProgress);
+        }
+
+        public static void EvaluatePatchBuffer(
+            byte[] bgraBuffer,
+            int stride,
+            int patchW,
+            int patchH,
+            int rowHeight,
+            RowPatchState prev,
+            bool isSelected,
+            bool cursorHovered,
+            double nowSec,
+            out bool hasAttention,
+            out bool hasInProgress)
+        {
+            hasAttention = false;
+            hasInProgress = false;
+            if (bgraBuffer == null || prev == null || patchW < 12 || patchH < 12) return;
+
             int[] rs = new int[5];
             int[] gs = new int[5];
             int[] bs = new int[5];
@@ -1153,9 +1217,9 @@ namespace GeminiApprove
             {
                 int sx = Math.Min(patchW - 1, Math.Max(0, ((s + 1) * patchW) / 6));
                 int off = sx * 4;
-                bs[s] = _patchBuffer[off];
-                gs[s] = _patchBuffer[off + 1];
-                rs[s] = _patchBuffer[off + 2];
+                bs[s] = bgraBuffer[off];
+                gs[s] = bgraBuffer[off + 1];
+                rs[s] = bgraBuffer[off + 2];
             }
             Array.Sort(rs);
             Array.Sort(gs);
@@ -1170,26 +1234,17 @@ namespace GeminiApprove
             int monoPixels = 0;
 
             int packedLen = patchW * patchH * 3;
-            RowPatchState prev;
-            if (!_rowPatchStates.TryGetValue(stateKey, out prev))
-            {
-                prev = new RowPatchState();
-                if (_rowPatchStates.Count > 128) _rowPatchStates.Clear();
-                _rowPatchStates[stateKey] = prev;
-            }
-
-            bool canDiff = prev.Pixels != null &&
-                           prev.Pixels.Length == packedLen &&
-                           prev.Width == patchW &&
-                           prev.Height == patchH &&
-                           Math.Abs(prev.RowTop - rowBounds.Top) <= 2.0 &&
-                           !cursorHovered &&
-                           !prev.CursorHovered;
+            int bgShift = Math.Abs(bgR - prev.BgR) + Math.Abs(bgG - prev.BgG) + Math.Abs(bgB - prev.BgB);
+            bool hasValidRef = !cursorHovered &&
+                               prev.ReferencePixels != null &&
+                               prev.ReferencePixels.Length == packedLen &&
+                               prev.Width == patchW &&
+                               prev.Height == patchH &&
+                               prev.IsSelected == isSelected &&
+                               bgShift < 12;
 
             int changedPixels = 0;
-            byte[] nextPixels = (prev.Pixels != null && prev.Pixels.Length == packedLen)
-                ? prev.Pixels
-                : new byte[packedLen];
+            byte[] currentPixels = cursorHovered ? null : new byte[packedLen];
 
             int dst = 0;
             for (int y = 0; y < patchH; y++)
@@ -1199,21 +1254,26 @@ namespace GeminiApprove
                 for (int x = 0; x < patchW; x++)
                 {
                     int off = rowOff + x * 4;
-                    int b = _patchBuffer[off];
-                    int g = _patchBuffer[off + 1];
-                    int r = _patchBuffer[off + 2];
+                    int b = bgraBuffer[off];
+                    int g = bgraBuffer[off + 1];
+                    int r = bgraBuffer[off + 2];
 
                     if (inScanBand)
                     {
-                        if (canDiff)
+                        int diff = Math.Abs(r - bgR) + Math.Abs(g - bgG) + Math.Abs(b - bgB);
+                        if (hasValidRef)
                         {
-                            int dr = Math.Abs(r - nextPixels[dst]) +
-                                     Math.Abs(g - nextPixels[dst + 1]) +
-                                     Math.Abs(b - nextPixels[dst + 2]);
-                            if (dr >= 25) changedPixels++;
+                            int refR = prev.ReferencePixels[dst];
+                            int refG = prev.ReferencePixels[dst + 1];
+                            int refB = prev.ReferencePixels[dst + 2];
+                            int refDiff = Math.Abs(refR - prev.BgR) + Math.Abs(refG - prev.BgG) + Math.Abs(refB - prev.BgB);
+                            if (diff >= 45 || refDiff >= 45)
+                            {
+                                int dr = Math.Abs(r - refR) + Math.Abs(g - refG) + Math.Abs(b - refB);
+                                if (dr >= 25) changedPixels++;
+                            }
                         }
 
-                        int diff = Math.Abs(r - bgR) + Math.Abs(g - bgG) + Math.Abs(b - bgB);
                         if (diff >= 55)
                         {
                             int maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
@@ -1223,36 +1283,93 @@ namespace GeminiApprove
                         }
                     }
 
-                    nextPixels[dst] = (byte)r;
-                    nextPixels[dst + 1] = (byte)g;
-                    nextPixels[dst + 2] = (byte)b;
+                    if (currentPixels != null)
+                    {
+                        currentPixels[dst] = (byte)r;
+                        currentPixels[dst + 1] = (byte)g;
+                        currentPixels[dst + 2] = (byte)b;
+                    }
                     dst += 3;
                 }
             }
 
-            prev.Width = patchW;
-            prev.Height = patchH;
-            prev.RowTop = rowBounds.Top;
-            prev.CursorHovered = cursorHovered;
-            prev.Pixels = nextPixels;
-
-            int minAccentPixels = Math.Max(10, (int)Math.Round(rh * rh * 0.015));
-            int minMonoPixels = Math.Max(12, (int)Math.Round(rh * rh * 0.015));
-            int minChangedPixels = Math.Max(10, (int)Math.Round(rh * rh * 0.008));
+            int minAccentPixels = Math.Max(10, (int)Math.Round(rowHeight * rowHeight * 0.015));
+            int minMonoPixels = Math.Max(12, (int)Math.Round(rowHeight * rowHeight * 0.015));
+            int minChangedPixels = Math.Max(10, (int)Math.Round(rowHeight * rowHeight * 0.008));
 
             hasAttention = accentPixels >= minAccentPixels;
 
-            if (!hasAttention && monoPixels >= minMonoPixels)
+            if (hasAttention)
             {
-                if (canDiff && changedPixels >= minChangedPixels)
+                prev.MotionActiveUntil = 0;
+                prev.WasInProgress = false;
+                prev.ReferencePixels = null;
+                return;
+            }
+
+            if (cursorHovered)
+            {
+                // Hovering overlays the 3-dots menu button and row highlight; drop reference pixels
+                // so hover exit starts clean, and bound hover grace to <=15s after last real rotation.
+                prev.ReferencePixels = null;
+                if (prev.WasInProgress && monoPixels >= minMonoPixels && nowSec <= prev.MotionActiveUntil)
                 {
-                    prev.MotionActiveUntil = nowSec + 6.5;
+                    double cappedExtend = Math.Min(nowSec + 5.0, prev.LastRealMotionAt + 15.0);
+                    if (cappedExtend > prev.MotionActiveUntil)
+                    {
+                        prev.MotionActiveUntil = cappedExtend;
+                    }
                 }
-                hasInProgress = nowSec <= prev.MotionActiveUntil;
+                hasInProgress = prev.WasInProgress && nowSec <= prev.MotionActiveUntil;
+                if (!hasInProgress) prev.WasInProgress = false;
+                return;
+            }
+
+            if (monoPixels >= minMonoPixels)
+            {
+                if (!hasValidRef)
+                {
+                    prev.Width = patchW;
+                    prev.Height = patchH;
+                    prev.IsSelected = isSelected;
+                    prev.BgR = bgR;
+                    prev.BgG = bgG;
+                    prev.BgB = bgB;
+                    prev.ReferencePixels = currentPixels;
+                    prev.ReferenceAt = nowSec;
+                }
+                else if (changedPixels >= minChangedPixels)
+                {
+                    // Anchor-frame motion confirmed: renew active window and advance reference frame.
+                    prev.LastRealMotionAt = nowSec;
+                    prev.MotionActiveUntil = nowSec + 12.0;
+                    prev.WasInProgress = true;
+                    prev.BgR = bgR;
+                    prev.BgG = bgG;
+                    prev.BgB = bgB;
+                    prev.ReferencePixels = currentPixels;
+                    prev.ReferenceAt = nowSec;
+                }
+                else if (nowSec - prev.ReferenceAt >= 0.65)
+                {
+                    // Do not advance ReferencePixels on rapid <650ms UIAObserver bursts when delta is
+                    // still below threshold (prevents "boiling frog" sliding-reference decay).
+                    prev.BgR = bgR;
+                    prev.BgG = bgG;
+                    prev.BgB = bgB;
+                    prev.ReferencePixels = currentPixels;
+                    prev.ReferenceAt = nowSec;
+                }
+
+                hasInProgress = prev.WasInProgress && nowSec <= prev.MotionActiveUntil;
+                if (!hasInProgress) prev.WasInProgress = false;
             }
             else
             {
+                // Trailing slot is visibly blank (no spinner and no accent dot).
                 prev.MotionActiveUntil = 0;
+                prev.WasInProgress = false;
+                prev.ReferencePixels = null;
             }
         }
 

@@ -18,6 +18,7 @@ namespace GeminiApprove
     {
         public bool? enabled { get; set; }
         public bool? checkOnComplete { get; set; }
+        public double? completionConfirmSeconds { get; set; }
         public double? minRunSeconds { get; set; }
         public bool? adaptiveMinRun { get; set; }
         public double? maxMinRunSeconds { get; set; }
@@ -63,7 +64,7 @@ namespace GeminiApprove
         public MachineOptions Machine = new MachineOptions();
         public LabelPolicy Policy = new LabelPolicy();
         public RunMode Mode = RunMode.Observe;
-        public int IntervalMs = 3000;
+        public int IntervalMs = 2750;
         public int Depth = 40;
         public double[] PressDelay = new[] { 0.4, 1.2 };
         public double[] FollowDelay = new[] { 0.4, 1.2 };
@@ -103,6 +104,7 @@ namespace GeminiApprove
                 Machine.AutoContinue = enabled;
 
                 if (ac.checkOnComplete.HasValue) Machine.CheckOnComplete = ac.checkOnComplete.Value;
+                if (ac.completionConfirmSeconds.HasValue) Machine.CompletionConfirmSeconds = ac.completionConfirmSeconds.Value;
                 if (ac.minRunSeconds.HasValue) Machine.ContinueMinRunSeconds = ac.minRunSeconds.Value;
                 if (ac.adaptiveMinRun.HasValue) Machine.ContinueAdaptiveMinRun = ac.adaptiveMinRun.Value;
                 if (ac.maxMinRunSeconds.HasValue) Machine.ContinueMaxMinRunSeconds = ac.maxMinRunSeconds.Value;
@@ -209,6 +211,8 @@ namespace GeminiApprove
                 if (d < 0 || d > 86400)
                     throw new ArgumentException("冷却和退避必须在 0..86400 秒");
             }
+            if (Machine.CompletionConfirmSeconds < 0 || Machine.CompletionConfirmSeconds > 120)
+                throw new ArgumentException("autoContinue.completionConfirmSeconds 必须在 0..120 秒");
             if (Machine.ContinueMaxMinRunSeconds < Machine.ContinueMinRunSeconds)
                 throw new ArgumentException("autoContinue.maxMinRunSeconds 不能小于 minRunSeconds");
             if (Machine.ContinueAdaptiveRatio < 0.1 || Machine.ContinueAdaptiveRatio > 1.0)
@@ -556,9 +560,26 @@ namespace GeminiApprove
             };
 
             string activePidKey = null;
+            double lastScanCompletedAt = -10.0;
+            bool pendingRescan = false;
 
             while (!stopping)
             {
+                if (session != null && machine.Idle && !pendingRescan)
+                {
+                    double minIdleGap = Math.Min(0.45, options.IntervalSeconds);
+                    while (!stopping)
+                    {
+                        double rem = minIdleGap - (Uptime() - lastScanCompletedAt);
+                        if (rem <= 0.005) break;
+                        Thread.Sleep(Math.Min(50, Math.Max(10, (int)(rem * 1000))));
+                    }
+                    if (stopping) break;
+                    // Drain stale UIA notifications emitted before this snapshot starts;
+                    // any UIA notification arriving during/after TakeSnapshot remains signaled.
+                    wakeEvent.Reset();
+                }
+
                 var pids = UiaSession.FindGeminiProcessIds();
                 var windows = UiaSession.FindGeminiWindows(pids);
 
@@ -610,6 +631,7 @@ namespace GeminiApprove
                 double scanStart = Uptime();
                 Snapshot snapshot = session.TakeSnapshot(windows);
                 double now = Uptime();
+                lastScanCompletedAt = now;
                 int scanMs = (int)((now - scanStart) * 1000);
 
                 if (options.Verbose)
@@ -673,6 +695,7 @@ namespace GeminiApprove
 
                 if (step.Done) break;
 
+                pendingRescan = step.Rescan;
                 double waitSec = step.Rescan ? 0.08 : machine.WakeInterval(Uptime(), options.IntervalSeconds);
                 double scanSec = now - scanStart;
                 if (machine.Idle && scanSec > 0.5)

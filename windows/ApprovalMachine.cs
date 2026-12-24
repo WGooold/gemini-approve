@@ -55,6 +55,7 @@ namespace GeminiApprove
 
         public bool AutoContinue = false;
         public bool CheckOnComplete = true;
+        public double CompletionConfirmSeconds = 4.5;
         public double ContinueMinRunSeconds = 180.0;
         public bool ContinueAdaptiveMinRun = true;
         public double ContinueMaxMinRunSeconds = 900.0;
@@ -155,6 +156,7 @@ namespace GeminiApprove
             public Scope Target;
             public double DiscoveredAt;
             public double? SwitchRequestedAt;
+            public double? EnteredTargetAt;
             public double? ArrivedAt;
             public double End;
             public double QuietUntil;
@@ -251,10 +253,12 @@ namespace GeminiApprove
         private readonly Dictionary<Scope, double> _followAfter = new Dictionary<Scope, double>();
         private readonly Dictionary<Scope, double> _followClearableAt = new Dictionary<Scope, double>();
         private readonly Dictionary<Scope, double> _runningSince = new Dictionary<Scope, double>();
+        private readonly Dictionary<Scope, double> _inactiveSince = new Dictionary<Scope, double>();
         private readonly Dictionary<Scope, RunDurationRecord> _lastRunDuration = new Dictionary<Scope, RunDurationRecord>();
         private readonly List<Scope> _pendingCompletionChecks = new List<Scope>();
         private readonly ContinueTimingStats _timingStats;
         private readonly Dictionary<Scope, int> _emptyVisits = new Dictionary<Scope, int>();
+        private readonly Dictionary<Scope, double> _emptyVisitLastAt = new Dictionary<Scope, double>();
         private readonly Dictionary<int, double> _navigationQuietUntil = new Dictionary<int, double>();
 
         public ApprovalMachine(MachineOptions options, IEnumerable<double> initialTimingSamples = null)
@@ -364,9 +368,11 @@ namespace GeminiApprove
             _followAfter.Clear();
             _followClearableAt.Clear();
             _runningSince.Clear();
+            _inactiveSince.Clear();
             _lastRunDuration.Clear();
             _pendingCompletionChecks.Clear();
             _emptyVisits.Clear();
+            _emptyVisitLastAt.Clear();
             _navigationQuietUntil.Clear();
             return new Step();
         }
@@ -394,7 +400,11 @@ namespace GeminiApprove
                                 Done = _options.Once
                             };
                         }
-                        if (SchedulePress(card, w, null, now, delay)) return new Step();
+                        if (SchedulePress(card, w, null, now, delay))
+                        {
+                            ClearEmptyVisitHistory(w.Scope);
+                            return new Step();
+                        }
                     }
                     foreach (WindowView w in readable)
                     {
@@ -410,6 +420,7 @@ namespace GeminiApprove
                                 Done = _options.Once
                             };
                         }
+                        ClearEmptyVisitHistory(w.Scope);
                         ScheduleContinue(intent, null, now, delay);
                         return new Step();
                     }
@@ -588,6 +599,7 @@ namespace GeminiApprove
                                 _consecutiveContinues[scope] = new ConsecutiveRecord { Count = nextCount, LastAt = now };
 
                                 double? recorded = null;
+                                FinalizeActiveRunDuration(scope, now);
                                 RunDurationRecord lastRun;
                                 if (_lastRunDuration.TryGetValue(scope, out lastRun))
                                 {
@@ -644,7 +656,11 @@ namespace GeminiApprove
                         else
                         {
                             _followAfter[trip.Target] = now + _options.FollowCooldown;
-                            _followClearableAt[trip.Target] = now + 3.0;
+                            int priorEmpty;
+                            if (_emptyVisits.TryGetValue(trip.Target, out priorEmpty) && priorEmpty > 0)
+                                _followClearableAt.Remove(trip.Target);
+                            else
+                                _followClearableAt[trip.Target] = now + 3.0;
                         }
                         trip.SwitchRequestedAt = now;
                         _deadline = now + RefreshBudget;
@@ -676,6 +692,7 @@ namespace GeminiApprove
                         }
                         if (w != null && now <= _deadline)
                         {
+                            trip.EnteredTargetAt = now;
                             trip.ArrivedAt = now;
                             trip.QuietUntil = now + (trip.IsCompletionCheck ? 3.5 : 4.0);
                             trip.End = now + 20.0;
@@ -693,7 +710,7 @@ namespace GeminiApprove
                             if (candidate != null)
                             {
                                 trip.SawCard = true;
-                                _emptyVisits[trip.Target] = 0;
+                                ClearEmptyVisitHistory(trip.Target);
                                 double? arr = trip.ArrivedAt;
                                 trip.ArrivedAt = null;
                                 if (SchedulePress(candidate, w, trip, now, delay) && arr.HasValue)
@@ -705,7 +722,7 @@ namespace GeminiApprove
                                 if (intent != null)
                                 {
                                     trip.SawCard = true;
-                                    _emptyVisits[trip.Target] = 0;
+                                    ClearEmptyVisitHistory(trip.Target);
                                     ScheduleContinue(intent, trip, now, delay);
                                 }
                             }
@@ -724,7 +741,14 @@ namespace GeminiApprove
                 case StateKind.Visiting:
                     {
                         Trip trip = _trip;
-                        if (snapshot.Lost(trip.Target)) return Finish(trip, "会话已变化，不自动切回");
+                        if (snapshot.Lost(trip.Target))
+                        {
+                            if (!trip.IsCompletionCheck && !trip.SawCard)
+                            {
+                                RecordEmptyVisit(trip.Target, now);
+                            }
+                            return Finish(trip, "会话已变化，不自动切回");
+                        }
                         WindowView w = snapshot.Window(trip.Target.Window);
                         if (w != null && w.Scope == trip.Target)
                         {
@@ -734,6 +758,8 @@ namespace GeminiApprove
                                 Approval card = NextCard(w, now);
                                 if (card != null)
                                 {
+                                    trip.SawCard = true;
+                                    ClearEmptyVisitHistory(trip.Target);
                                     var step = new Step();
                                     if (trip.ArrivedAt.HasValue)
                                     {
@@ -747,32 +773,62 @@ namespace GeminiApprove
                                 if (intent != null)
                                 {
                                     trip.SawCard = true;
-                                    _emptyVisits[trip.Target] = 0;
+                                    ClearEmptyVisitHistory(trip.Target);
                                     ScheduleContinue(intent, trip, now, delay);
                                     return new Step();
+                                }
+                            }
+
+                            if (!trip.SawCard && w.Complete && w.IsGenerating && w.Cards.Count == 0 && trip.EnteredTargetAt.HasValue)
+                            {
+                                double fastSettle = trip.IsCompletionCheck ? 0.60 : 2.40;
+                                double fastExitAt = trip.EnteredTargetAt.Value + fastSettle;
+                                if (fastExitAt < trip.QuietUntil)
+                                {
+                                    trip.QuietUntil = fastExitAt;
                                 }
                             }
                         }
                         if (!trip.StopAfterReturn && now < Math.Min(trip.QuietUntil, trip.End)) return new Step();
 
+                        RowView originRow = (w != null && w.Scope == trip.Target && trip.Target.Window == trip.Origin.Window)
+                            ? w.Row(trip.Origin.Conversation)
+                            : null;
+                        bool shouldReturn = _options.SwitchBack || (!trip.SawCard && originRow != null && originRow.Actionable);
+
                         string msg;
                         if (trip.IsCompletionCheck)
                         {
-                            msg = trip.SawCard ? null : "刚结束的会话无需继续，准备切回";
+                            if (trip.SawCard)
+                            {
+                                msg = null;
+                            }
+                            else if (w != null && w.Scope == trip.Target && w.IsGenerating)
+                            {
+                                msg = shouldReturn ? "目标会话仍在运行，准备切回" : "目标会话仍在运行";
+                            }
+                            else
+                            {
+                                msg = shouldReturn ? "刚结束的会话无需继续，准备切回" : "刚结束的会话无需继续";
+                            }
                         }
                         else
                         {
-                            int attemptCount;
-                            _emptyVisits.TryGetValue(trip.Target, out attemptCount);
-                            double[] ladder = new[] { 30.0, 60.0, 120.0, Math.Max(120.0, _options.FollowIdleBackoff) };
-                            double retry = trip.SawCard ? _options.FollowCooldown : ladder[Math.Min(attemptCount, ladder.Length - 1)];
-                            _emptyVisits[trip.Target] = trip.SawCard ? 0 : attemptCount + 1;
-                            _followAfter[trip.Target] = now + retry;
-                            _followClearableAt[trip.Target] = now + 3.0;
-                            msg = trip.SawCard ? null : "目标未发现确认卡，" + (int)retry + " 秒后再看";
+                            if (trip.SawCard)
+                            {
+                                ClearEmptyVisitHistory(trip.Target);
+                                _followAfter[trip.Target] = now + _options.FollowCooldown;
+                                _followClearableAt[trip.Target] = now + 3.0;
+                                msg = null;
+                            }
+                            else
+                            {
+                                int retrySec = RecordEmptyVisit(trip.Target, now);
+                                msg = "目标未发现确认卡，" + retrySec + " 秒后再看";
+                            }
                         }
 
-                        if (!_options.SwitchBack) return Finish(trip, msg);
+                        if (!shouldReturn) return Finish(trip, msg);
 
                         _due = now + Math.Max(RecheckGap, delay.Navigation);
                         _deadline = _due + RefreshBudget;
@@ -797,6 +853,7 @@ namespace GeminiApprove
                             if (card != null)
                             {
                                 trip.SawCard = true;
+                                ClearEmptyVisitHistory(trip.Target);
                                 var step = new Step();
                                 if (trip.ArrivedAt.HasValue)
                                 {
@@ -810,7 +867,7 @@ namespace GeminiApprove
                             if (intent != null)
                             {
                                 trip.SawCard = true;
-                                _emptyVisits[trip.Target] = 0;
+                                ClearEmptyVisitHistory(trip.Target);
                                 ScheduleContinue(intent, trip, now, delay);
                                 return new Step();
                             }
@@ -894,6 +951,44 @@ namespace GeminiApprove
             return new Step();
         }
 
+        private int RecordEmptyVisit(Scope target, double now)
+        {
+            int attemptCount;
+            _emptyVisits.TryGetValue(target, out attemptCount);
+            double[] ladder = new[] { 30.0, 60.0, 120.0, Math.Max(120.0, _options.FollowIdleBackoff) };
+            double retry = ladder[Math.Min(attemptCount, ladder.Length - 1)];
+            _emptyVisits[target] = attemptCount + 1;
+            _emptyVisitLastAt[target] = now;
+            _followAfter[target] = now + retry;
+            _followClearableAt.Remove(target);
+            return (int)retry;
+        }
+
+        private void ClearEmptyVisitHistory(Scope scope)
+        {
+            if (scope == null) return;
+            _emptyVisits.Remove(scope);
+            _emptyVisitLastAt.Remove(scope);
+        }
+
+        private void FinalizeActiveRunDuration(Scope scope, double now)
+        {
+            if (scope == null || _lastRunDuration.ContainsKey(scope)) return;
+            double startedAt;
+            if (_runningSince.TryGetValue(scope, out startedAt))
+            {
+                double endRef;
+                if (!_inactiveSince.TryGetValue(scope, out endRef)) endRef = now;
+                double elapsed = Math.Max(0.0, endRef - startedAt);
+                if (elapsed >= 10.0)
+                {
+                    _runningSince.Remove(scope);
+                    _inactiveSince.Remove(scope);
+                    _lastRunDuration[scope] = new RunDurationRecord { Duration = elapsed, EndedAt = now };
+                }
+            }
+        }
+
         private void DeferNavigation(int windowId, double now)
         {
             _navigationQuietUntil[windowId] = now + RefreshBudget;
@@ -948,6 +1043,12 @@ namespace GeminiApprove
 
             foreach (int k in _navigationQuietUntil.Keys.Where(k => !open.Contains(k) || now >= _navigationQuietUntil[k]).ToList())
                 _navigationQuietUntil.Remove(k);
+            double emptyExpiry = Math.Max(1200.0, _options.FollowIdleBackoff * 2.0);
+            foreach (Scope k in _emptyVisitLastAt.Keys.Where(k => !open.Contains(k.Window) || now - _emptyVisitLastAt[k] > emptyExpiry).ToList())
+            {
+                _emptyVisitLastAt.Remove(k);
+                _emptyVisits.Remove(k);
+            }
             foreach (Scope k in _followClearableAt.Keys.Where(k => !open.Contains(k.Window)).ToList())
                 _followClearableAt.Remove(k);
             foreach (Scope k in _followAfter.Keys.ToList())
@@ -956,6 +1057,11 @@ namespace GeminiApprove
                 {
                     _followAfter.Remove(k);
                     _followClearableAt.Remove(k);
+                    continue;
+                }
+                int emptyCount;
+                if (_emptyVisits.TryGetValue(k, out emptyCount) && emptyCount > 0)
+                {
                     continue;
                 }
                 double clearAt;
@@ -968,13 +1074,14 @@ namespace GeminiApprove
                     {
                         _followAfter.Remove(k);
                         _followClearableAt.Remove(k);
-                        _emptyVisits.Remove(k);
                     }
                 }
             }
 
             foreach (Scope k in _runningSince.Keys.Where(k => !open.Contains(k.Window)).ToList())
                 _runningSince.Remove(k);
+            foreach (Scope k in _inactiveSince.Keys.Where(k => !open.Contains(k.Window)).ToList())
+                _inactiveSince.Remove(k);
             foreach (Scope k in _lastRunDuration.Keys.Where(k => !open.Contains(k.Window) || now - _lastRunDuration[k].EndedAt > 180.0).ToList())
                 _lastRunDuration.Remove(k);
             _pendingCompletionChecks.RemoveAll(s => !open.Contains(s.Window));
@@ -986,35 +1093,72 @@ namespace GeminiApprove
                 {
                     if (row.Id != null && row.Id.StartsWith("route:", StringComparison.Ordinal)) continue;
                     var scope = new Scope(w.Id, row.Id);
-                    bool active = row.InProgress || (string.Equals(w.Selection, row.Id, StringComparison.Ordinal) && w.IsGenerating);
-                    if (string.Equals(w.Selection, row.Id, StringComparison.Ordinal))
+                    bool isSelected = string.Equals(w.Selection, row.Id, StringComparison.Ordinal);
+                    bool active = row.InProgress || (isSelected && w.IsGenerating);
+                    if (isSelected)
                     {
                         _pendingCompletionChecks.RemoveAll(s => s == scope);
                     }
                     if (active)
                     {
-                        if (!_runningSince.ContainsKey(scope)) _runningSince[scope] = now;
+                        double activeStart;
+                        if (!_runningSince.TryGetValue(scope, out activeStart))
+                        {
+                            _runningSince[scope] = now;
+                        }
+                        else if (now - activeStart >= 5.0)
+                        {
+                            // Clear any unconsumed duration record from an earlier normal turn once a new turn
+                            // is sustainably underway (well past VerifyingContinue's 0.30s confirmation window).
+                            _lastRunDuration.Remove(scope);
+                        }
+                        _inactiveSince.Remove(scope);
                         _pendingCompletionChecks.RemoveAll(s => s == scope);
                     }
                     else
                     {
                         double startedAt;
-                        if (_runningSince.TryGetValue(scope, out startedAt))
+                        if (!_runningSince.TryGetValue(scope, out startedAt))
                         {
-                            _runningSince.Remove(scope);
-                            double elapsed = now - startedAt;
-                            if (elapsed >= 10.0)
-                            {
-                                _lastRunDuration[scope] = new RunDurationRecord { Duration = elapsed, EndedAt = now };
-                            }
-                            if (_options.AutoContinue && _options.CheckOnComplete &&
-                                elapsed >= EffectiveMinRunSeconds &&
-                                !string.Equals(w.Selection, row.Id, StringComparison.Ordinal) &&
-                                !row.Attention &&
-                                !_pendingCompletionChecks.Contains(scope))
-                            {
-                                _pendingCompletionChecks.Add(scope);
-                            }
+                            _inactiveSince.Remove(scope);
+                            continue;
+                        }
+
+                        bool visibleStepLimit = isSelected && !w.IsGenerating && w.Cards.Count == 0 && w.ContinuePrompt != null;
+                        bool pausedForApproval = (!isSelected && row.Attention) || (isSelected && w.Cards.Count > 0);
+                        if (!visibleStepLimit && (pausedForApproval || !w.Complete || (!isSelected && !row.Actionable)))
+                        {
+                            _inactiveSince.Remove(scope);
+                            continue;
+                        }
+
+                        double inactiveStart;
+                        if (!_inactiveSince.TryGetValue(scope, out inactiveStart))
+                        {
+                            _inactiveSince[scope] = now;
+                            inactiveStart = now;
+                        }
+
+                        double confirmWindow = visibleStepLimit ? 0.0 : Math.Max(0.0, _options.CompletionConfirmSeconds);
+                        if (now - inactiveStart < confirmWindow)
+                        {
+                            continue;
+                        }
+
+                        _inactiveSince.Remove(scope);
+                        _runningSince.Remove(scope);
+                        double elapsed = Math.Max(0.0, inactiveStart - startedAt);
+                        if (elapsed >= 10.0)
+                        {
+                            _lastRunDuration[scope] = new RunDurationRecord { Duration = elapsed, EndedAt = now };
+                        }
+                        if (_options.AutoContinue && _options.CheckOnComplete &&
+                            elapsed >= EffectiveMinRunSeconds &&
+                            !isSelected &&
+                            !row.Attention &&
+                            !_pendingCompletionChecks.Contains(scope))
+                        {
+                            _pendingCompletionChecks.Add(scope);
                         }
                     }
                 }

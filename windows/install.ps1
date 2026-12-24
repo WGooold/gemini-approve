@@ -36,15 +36,29 @@ $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 if (-not (Test-Path $CfgDst)) {
     Copy-Item -Force $CfgSrc $CfgDst
 } else {
-    # Backfill autoContinue section on upgrade if missing in pre-existing config.json
+    # Backfill new fields and migrate old 3000ms harmonic poll interval on upgrade
     $existingRaw = [System.IO.File]::ReadAllText($CfgDst, [System.Text.Encoding]::UTF8)
     $existingObj = $existingRaw | ConvertFrom-Json
-    if ($null -eq $existingObj.PSObject.Properties['autoContinue']) {
-        $defaultObj = ([System.IO.File]::ReadAllText($CfgSrc, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
-        $existingObj | Add-Member -NotePropertyName 'autoContinue' -NotePropertyValue $defaultObj.autoContinue
+    $defaultObj = ([System.IO.File]::ReadAllText($CfgSrc, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+    $cfgChanged = $false
+
+    if ($existingObj.intervalMs -eq 3000) {
+        $existingObj.intervalMs = $defaultObj.intervalMs
+        $cfgChanged = $true
+    }
+    $autoProp = $existingObj.PSObject.Properties['autoContinue']
+    if ($null -eq $autoProp -or $null -eq $autoProp.Value -or $autoProp.Value -isnot [PSCustomObject]) {
+        $existingObj | Add-Member -Force -NotePropertyName 'autoContinue' -NotePropertyValue $defaultObj.autoContinue
+        $cfgChanged = $true
+    } elseif ($null -eq $autoProp.Value.PSObject.Properties['completionConfirmSeconds']) {
+        $autoProp.Value | Add-Member -NotePropertyName 'completionConfirmSeconds' -NotePropertyValue $defaultObj.autoContinue.completionConfirmSeconds
+        $cfgChanged = $true
+    }
+
+    if ($cfgChanged) {
         $mergedJson = $existingObj | ConvertTo-Json -Depth 10
         [System.IO.File]::WriteAllText($CfgDst, $mergedJson, $Utf8NoBom)
-        Write-Host "Upgraded config.json with default autoContinue block: $CfgDst"
+        Write-Host "Upgraded config.json defaults: $CfgDst"
     }
 }
 

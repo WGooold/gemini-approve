@@ -1,5 +1,5 @@
 {
-  "intervalMs": 3000,
+  "intervalMs": 2750,
   "maxDepth": 40,
   "allowLabels": [
     "允许",
@@ -146,6 +146,7 @@
       2.0
     ],
     "checkOnComplete": true,
+    "completionConfirmSeconds": 4.5,
     "minRunSeconds": 180,
     "adaptiveMinRun": true,
     "maxMinRunSeconds": 900,
