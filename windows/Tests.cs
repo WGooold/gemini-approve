@@ -24,6 +24,7 @@ namespace GeminiApprove
             string selected = SourceConv,
             bool complete = true,
             bool attention = false,
+            bool approvalFlag = false,
             bool targetInProgress = false,
             bool draft = false,
             bool isGenerating = false,
@@ -39,9 +40,9 @@ namespace GeminiApprove
                 ComposerEmpty = !draft,
                 Rows = new List<RowView>
                 {
-                    new RowView { Id = SourceConv, Attention = false, InProgress = false, Actionable = true, Returnable = true },
-                    new RowView { Id = TargetConv, Attention = attention, InProgress = targetInProgress, Actionable = true, Returnable = true },
-                    new RowView { Id = OtherConv, Attention = false, InProgress = false, Actionable = true, Returnable = true }
+                    new RowView { Id = SourceConv, Attention = false, ApprovalFlag = false, InProgress = false, Actionable = true, Returnable = true },
+                    new RowView { Id = TargetConv, Attention = attention || approvalFlag, ApprovalFlag = approvalFlag, InProgress = targetInProgress, Actionable = true, Returnable = true },
+                    new RowView { Id = OtherConv, Attention = false, ApprovalFlag = false, InProgress = false, Actionable = true, Returnable = true }
                 },
                 Cards = cards ?? new List<CardView>(),
                 IsGenerating = isGenerating,
@@ -545,6 +546,34 @@ namespace GeminiApprove
                             r = 185; g = 190; b = 198;
                         }
                     }
+                    else if (iconKind == "flag_orange" || iconKind == "flag_blue")
+                    {
+                        byte fr = iconKind == "flag_orange" ? (byte)0xFE : (byte)0x31;
+                        byte fg = iconKind == "flag_orange" ? (byte)0x4A : (byte)0x86;
+                        byte fb = iconKind == "flag_orange" ? (byte)0x00 : (byte)0xFF;
+                        int x0 = (w - 15) / 2;
+                        int y0 = (h - 19) / 2;
+                        int lx = x - x0;
+                        int ly = y - y0;
+                        if (lx >= 0 && lx < 15 && ly >= 0 && ly < 19)
+                        {
+                            bool pole = lx <= 1 && ly >= 1;
+                            bool topBar = (ly == 1 && lx <= 7) || (ly == 2 && lx <= 14);
+                            bool rightEdge = lx >= 13 && ly >= 2 && ly <= 12;
+                            bool bottomBar = (ly == 11 && lx <= 7) || (ly == 12 && lx <= 14) || (ly == 13 && lx >= 7 && lx <= 12);
+                            if (pole || topBar || rightEdge || bottomBar)
+                            {
+                                r = fr; g = fg; b = fb;
+                            }
+                        }
+                    }
+                    else if (iconKind == "clipped_dot")
+                    {
+                        if (Math.Abs(dx) <= 5.5 && dy >= -1.5 && dy <= 1.5)
+                        {
+                            r = 0x31; g = 0x86; b = 0xFF;
+                        }
+                    }
                     buf[off] = b;
                     buf[off + 1] = g;
                     buf[off + 2] = r;
@@ -579,9 +608,30 @@ namespace GeminiApprove
             UiaSession.EvaluatePatchBuffer(staticSelected, 32 * 4, 32, 28, 36, staticState, true, false, 11.0, out att, out spin);
             Check(!spin, "selection background tint change does not trigger false spinner motion");
 
+            bool flag;
             byte[] blueDot = RenderSyntheticPatch(32, 28, 30, 31, 34, "dot", 0.0);
-            UiaSession.EvaluatePatchBuffer(blueDot, 32 * 4, 32, 28, 36, state, false, false, 20.0, out att, out spin);
-            Check(att && !spin, "detects blue attention dot and clears spinner");
+            UiaSession.EvaluatePatchBuffer(blueDot, 32 * 4, 32, 28, 36, state, false, false, 20.0, out att, out flag, out spin);
+            Check(att && !flag && !spin, "unread blue round dot sets Attention=true and ApprovalFlag=false");
+
+            byte[] blueDotLight = RenderSyntheticPatch(44, 40, 255, 255, 255, "dot", 0.0);
+            UiaSession.EvaluatePatchBuffer(blueDotLight, 44 * 4, 44, 40, 48, state, false, false, 21.0, out att, out flag, out spin);
+            Check(att && !flag && !spin, "1.5x light-theme unread blue dot keeps ApprovalFlag=false");
+
+            byte[] clippedDot = RenderSyntheticPatch(44, 40, 255, 255, 255, "clipped_dot", 0.0);
+            UiaSession.EvaluatePatchBuffer(clippedDot, 44 * 4, 44, 40, 48, state, false, false, 22.0, out att, out flag, out spin);
+            Check(!flag, "scroll-clipped blue dot fragment is never misclassified as approval flag");
+
+            byte[] orangeFlagLight = RenderSyntheticPatch(44, 40, 255, 255, 255, "flag_orange", 0.0);
+            UiaSession.EvaluatePatchBuffer(orangeFlagLight, 44 * 4, 44, 40, 48, state, false, false, 23.0, out att, out flag, out spin);
+            Check(att && flag && !spin, "live 1.5x #FE4A00 pending-confirmation flag sets ApprovalFlag=true");
+
+            byte[] orangeFlagDark = RenderSyntheticPatch(44, 40, 30, 31, 34, "flag_orange", 0.0);
+            UiaSession.EvaluatePatchBuffer(orangeFlagDark, 44 * 4, 44, 40, 48, state, false, false, 24.0, out att, out flag, out spin);
+            Check(att && flag && !spin, "dark-theme pending-confirmation flag sets ApprovalFlag=true");
+
+            byte[] blueFlagShape = RenderSyntheticPatch(44, 40, 30, 31, 34, "flag_blue", 0.0);
+            UiaSession.EvaluatePatchBuffer(blueFlagShape, 44 * 4, 44, 40, 48, state, false, false, 25.0, out att, out flag, out spin);
+            Check(att && flag && !spin, "hollow Material flag silhouette sets ApprovalFlag=true even if colored blue");
         }
 
         private static void AutoContinueEnforces30MinFloorAndRejectsHumanPrerequisites()
@@ -679,12 +729,29 @@ namespace GeminiApprove
             Check(retAfterNormal.Action != null && retAfterNormal.Action.Navigation.Returning, "returns to Origin");
             m.Tick(Snap(MakeWindow(selected: SourceConv, attention: false)), 6264.1, d);
             m.Tick(Snap(MakeWindow(selected: SourceConv, attention: false)), 6280.0, d); // 15s clears mute
-            // Later short 5s background turn on TargetConv (even sitting idle 1800s+ after!) MUST NOT switch tabs:
+            // Later short 5s background turn on TargetConv with UNREAD BLUE DOT (approvalFlag=false) NEVER switches tabs:
             m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: true)), 6285.0, d);
-            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 6290.0, d); // 5s < 1800s
-            Check(m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 6290.6, d).Action == null &&
-                  m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 8100.0, d).Action == null,
-                "subsequent 5s background turn never switches tabs immediately or after 30min+ unread idle");
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true, approvalFlag: false)), 6290.0, d); // 5s < 1800s
+            Check(m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true, approvalFlag: false)), 6290.6, d).Action == null &&
+                  m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true, approvalFlag: false)), 8100.0, d).Action == null,
+                "subsequent 5s background turn with unread blue dot never switches tabs immediately or after 30min+ unread idle");
+
+            // 3b-flag. HOWEVER, a short 4s (<30min!) background turn that lights up APPROVAL FLAG (approvalFlag=true, "小旗子")
+            //          MUST bypass the 30-min gate, immediately switch to TargetConv, click the confirmation card, and resume!
+            var fastBgCardId = new CardID(bgScope, new List<string> { "Allow Orbis MCC run_command?" });
+            var fastBgCard = new CardView { Id = fastBgCardId, Approval = new Approval(fastBgCardId, "在此对话中允许") };
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: true)), 8101.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, approvalFlag: true)), 8105.0, d); // only 4s (< 1800s), but has ApprovalFlag!
+            Step navFastFlag = m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, approvalFlag: true)), 8105.6, d);
+            Check(navFastFlag.Action != null && navFastFlag.Action.Kind == ActionKind.Navigate && navFastFlag.Action.Navigation.To == TargetConv,
+                "4s (<30min) background conversation with ApprovalFlag ('小旗子') immediately switches tabs to approve");
+            m.Tick(Snap(MakeWindow(selected: TargetConv, cards: new List<CardView> { fastBgCard })), 8106.0, d);
+            Step pressFastFlag = m.Tick(Snap(MakeWindow(selected: TargetConv, cards: new List<CardView> { fastBgCard })), 8106.6, d);
+            Check(pressFastFlag.Action != null && pressFastFlag.Action.Kind == ActionKind.Press,
+                "auto-clicks background confirmation card after following ApprovalFlag");
+            m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: true)), 8107.0, d);
+            m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: true)), 8107.5, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false)), 8109.0, d); // back to Idle on SourceConv
 
             // 3c. Foreground confirmation card on currently visible conversation STILL clicks immediately (<30min) without switching!
             var fgCardId = new CardID(fgScope, new List<string> { "Allow Orbis MCC tool execution?" });

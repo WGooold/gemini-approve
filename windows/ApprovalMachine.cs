@@ -523,15 +523,19 @@ namespace GeminiApprove
                             : CanReturnToRow(originRow);
                         if (!originCanReturn) continue;
 
-                        RowView targetRow = w.Rows.FirstOrDefault(r =>
+                        Func<RowView, bool> isRowEligible = r =>
                         {
                             if (!IsRealConversationId(r.Id)) return false;
                             var t = new Scope(w.Id, r.Id);
                             double after;
                             bool cooled = !_followAfter.TryGetValue(t, out after) || now >= after;
                             bool muted = _mutedConversations.ContainsKey(r.Id);
-                            return t != origin && r.Actionable && r.Attention && cooled && !muted && HasMetFollowMinRun(t, now);
-                        });
+                            bool hasSignal = r.Attention || r.ApprovalFlag;
+                            bool passesRunGate = r.ApprovalFlag || HasMetFollowMinRun(t, now);
+                            return t != origin && r.Actionable && hasSignal && cooled && !muted && passesRunGate;
+                        };
+                        RowView targetRow = w.Rows.FirstOrDefault(r => r.ApprovalFlag && isRowEligible(r)) ??
+                                            w.Rows.FirstOrDefault(isRowEligible);
                         if (targetRow != null)
                         {
                             var target = new Scope(w.Id, targetRow.Id);
@@ -740,7 +744,8 @@ namespace GeminiApprove
                         bool targetEligible = targetRow != null && targetRow.Actionable && !targetMuted &&
                                               (trip.IsCompletionCheck
                                                   ? !targetRow.InProgress
-                                                  : (targetRow.Attention && HasMetFollowMinRun(trip.Target, now)));
+                                                  : ((targetRow.Attention || targetRow.ApprovalFlag) &&
+                                                     (targetRow.ApprovalFlag || HasMetFollowMinRun(trip.Target, now))));
                         if (w.Cards.Count > 0 || NextContinue(w, now) != null || !originEligible || !targetEligible)
                         {
                             if (trip.IsCompletionCheck)
@@ -1401,7 +1406,7 @@ namespace GeminiApprove
                 if (w != null && w.Complete && w.Scope != null && w.Scope != k)
                 {
                     RowView r = w.Row(k.Conversation);
-                    if (r != null && !r.Attention)
+                    if (r != null && !r.Attention && !r.ApprovalFlag)
                     {
                         _followAfter.Remove(k);
                         _followClearableAt.Remove(k);
@@ -1514,7 +1519,7 @@ namespace GeminiApprove
                                 mutedState.PromptAbsentWhileSelectedSince = null;
                                 if (w.Complete && row.Actionable)
                                 {
-                                    if (!row.Attention)
+                                    if (!row.Attention && !row.ApprovalFlag)
                                     {
                                         if (!mutedState.AttentionAbsentSince.HasValue)
                                             mutedState.AttentionAbsentSince = now;
@@ -1555,7 +1560,7 @@ namespace GeminiApprove
                             inactiveStart = now;
                         }
 
-                        bool pausedForApproval = (!isSelected && row.Attention) || (isSelected && w.Cards.Count > 0);
+                        bool pausedForApproval = (!isSelected && (row.Attention || row.ApprovalFlag)) || (isSelected && w.Cards.Count > 0);
                         if (!visibleStepLimit && pausedForApproval)
                         {
                             continue;
@@ -1585,6 +1590,7 @@ namespace GeminiApprove
                             elapsed >= EffectiveMinRunSeconds &&
                             !isSelected &&
                             !row.Attention &&
+                            !row.ApprovalFlag &&
                             !_pendingCompletionChecks.Contains(scope))
                         {
                             _pendingCompletionChecks.Add(scope);

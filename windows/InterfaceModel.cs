@@ -870,6 +870,7 @@ namespace GeminiApprove
     {
         public string Id { get; set; }
         public bool Attention { get; set; }
+        public bool ApprovalFlag { get; set; }
         public bool Actionable { get; set; }
         public bool Returnable { get; set; }
         public bool InProgress { get; set; }

@@ -549,6 +549,7 @@ namespace GeminiApprove
                             {
                                 Id = routeKey,
                                 Attention = uiaAttention,
+                                ApprovalFlag = uiaAttention,
                                 InProgress = uiaInProgress,
                                 Actionable = actionable,
                                 Returnable = enabledRoute
@@ -590,14 +591,16 @@ namespace GeminiApprove
                                        cursorPt.Y >= sr.Bounds.Top - 6 && cursorPt.Y <= sr.Bounds.Bottom + 6;
 
                         bool hasAttention;
+                        bool hasApprovalFlag;
                         bool hasSpinner;
                         string stateKey = hwnd.ToString() + ":" + sr.View.Id;
                         AnalyzeTrailingRowPatch(_captureBitmap, winRect, sr.Bounds, stateKey, sr.IsActive, hovered, nowSec,
-                            out hasAttention, out hasSpinner);
+                            out hasAttention, out hasApprovalFlag, out hasSpinner);
 
                         if (!sr.IsActive && hasAttention)
                         {
                             sr.View.Attention = true;
+                            if (hasApprovalFlag) sr.View.ApprovalFlag = true;
                         }
                         if (hasSpinner && !sr.View.Attention)
                         {
@@ -1438,9 +1441,11 @@ namespace GeminiApprove
             bool cursorHovered,
             double nowSec,
             out bool hasAttention,
+            out bool hasApprovalFlag,
             out bool hasInProgress)
         {
             hasAttention = false;
+            hasApprovalFlag = false;
             hasInProgress = false;
             if (bmp == null) return;
 
@@ -1517,7 +1522,7 @@ namespace GeminiApprove
             }
 
             EvaluatePatchBuffer(_patchBuffer, stride, patchW, patchH, rh, prev, isSelected, cursorHovered, nowSec,
-                out hasAttention, out hasInProgress);
+                out hasAttention, out hasApprovalFlag, out hasInProgress);
         }
 
         public static void EvaluatePatchBuffer(
@@ -1533,7 +1538,27 @@ namespace GeminiApprove
             out bool hasAttention,
             out bool hasInProgress)
         {
+            bool unusedApprovalFlag;
+            EvaluatePatchBuffer(bgraBuffer, stride, patchW, patchH, rowHeight, prev, isSelected, cursorHovered, nowSec,
+                out hasAttention, out unusedApprovalFlag, out hasInProgress);
+        }
+
+        public static void EvaluatePatchBuffer(
+            byte[] bgraBuffer,
+            int stride,
+            int patchW,
+            int patchH,
+            int rowHeight,
+            RowPatchState prev,
+            bool isSelected,
+            bool cursorHovered,
+            double nowSec,
+            out bool hasAttention,
+            out bool hasApprovalFlag,
+            out bool hasInProgress)
+        {
             hasAttention = false;
+            hasApprovalFlag = false;
             hasInProgress = false;
             if (bgraBuffer == null || prev == null || patchW < 12 || patchH < 12) return;
 
@@ -1558,6 +1583,11 @@ namespace GeminiApprove
             int scanY0 = Math.Max(1, (int)(patchH * 0.12));
             int scanY1 = Math.Min(patchH - 1, (int)Math.Ceiling(patchH * 0.88));
             int accentPixels = 0;
+            int warmAccentPixels = 0;
+            int accMinX = patchW;
+            int accMaxX = -1;
+            int accMinY = patchH;
+            int accMaxY = -1;
             int monoPixels = 0;
 
             int packedLen = patchW * patchH * 3;
@@ -1605,8 +1635,19 @@ namespace GeminiApprove
                         {
                             int maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
                             int minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
-                            if ((maxC - minC) >= 65) accentPixels++;
-                            else monoPixels++;
+                            if ((maxC - minC) >= 55)
+                            {
+                                accentPixels++;
+                                if (r - b >= 45) warmAccentPixels++;
+                                if (x < accMinX) accMinX = x;
+                                if (x > accMaxX) accMaxX = x;
+                                if (y < accMinY) accMinY = y;
+                                if (y > accMaxY) accMaxY = y;
+                            }
+                            else
+                            {
+                                monoPixels++;
+                            }
                         }
                     }
 
@@ -1628,6 +1669,55 @@ namespace GeminiApprove
 
             if (hasAttention)
             {
+                int bw = accMaxX - accMinX + 1;
+                int bh = accMaxY - accMinY + 1;
+                double fill = (double)accentPixels / Math.Max(1, bw * bh);
+
+                // 1. Color cue: Gemini pending-confirmation flag renders in warm orange-red (#FE4A00 / coral),
+                //    whereas normal unread completion dot renders in Google Blue (#3186FF / #0B57D0).
+                bool isWarmIcon = bw >= 5 && bh >= 6 && warmAccentPixels * 2 >= accentPixels;
+
+                // 2. Theme-agnostic morphology cue: Material 'flag' icon is taller/hollow (fill ~0.35, hollow center,
+                //    left flagpole stem with empty bottom-right), whereas '.blue-dot' is a compact solid circle (fill ~0.80).
+                bool isFlagShape = false;
+                if (bw >= 6 && bh >= 8 && bh >= bw - 1 && fill <= 0.58)
+                {
+                    int midX = accMinX + (bw - 1) / 2;
+                    int midY = accMinY + (bh - 1) / 2;
+                    int stemTopY = accMaxY - Math.Max(1, bh / 4);
+                    int centerHits = 0;
+                    int bottomLeft = 0;
+                    int bottomRight = 0;
+
+                    for (int yy = accMinY; yy <= accMaxY; yy++)
+                    {
+                        int rOff = yy * stride;
+                        for (int xx = accMinX; xx <= accMaxX; xx++)
+                        {
+                            int pOff = rOff + xx * 4;
+                            int pb = bgraBuffer[pOff];
+                            int pg = bgraBuffer[pOff + 1];
+                            int pr = bgraBuffer[pOff + 2];
+                            int pDiff = Math.Abs(pr - bgR) + Math.Abs(pg - bgG) + Math.Abs(pb - bgB);
+                            if (pDiff < 55) continue;
+                            int pMax = pr > pg ? (pr > pb ? pr : pb) : (pg > pb ? pg : pb);
+                            int pMin = pr < pg ? (pr < pb ? pr : pb) : (pg < pb ? pg : pb);
+                            if ((pMax - pMin) < 55) continue;
+
+                            if (Math.Abs(xx - midX) <= 1 && Math.Abs(yy - midY) <= 1)
+                                centerHits++;
+                            if (yy >= stemTopY)
+                            {
+                                if (xx <= midX) bottomLeft++;
+                                else bottomRight++;
+                            }
+                        }
+                    }
+
+                    isFlagShape = centerHits <= 4 || (bottomLeft >= 2 && bottomRight == 0);
+                }
+
+                hasApprovalFlag = isWarmIcon || isFlagShape;
                 prev.MotionActiveUntil = 0;
                 prev.WasInProgress = false;
                 prev.ReferencePixels = null;

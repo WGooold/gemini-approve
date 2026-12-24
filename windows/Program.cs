@@ -758,7 +758,8 @@ namespace GeminiApprove
                           " 选中会话=" + snapshot.Windows.Count(w => w.Scope != null) +
                           " 空闲输入框=" + snapshot.Windows.Count(w => w.ComposerEmpty) +
                           " 生成中=" + snapshot.Windows.Count(w => w.IsGenerating) +
-                          " 待处理=" + snapshot.Windows.Sum(w => w.Rows != null ? w.Rows.Count(r => r.Attention) : 0) +
+                          " 待确认旗标=" + snapshot.Windows.Sum(w => w.Rows != null ? w.Rows.Count(r => r.ApprovalFlag) : 0) +
+                          " 未读蓝点=" + snapshot.Windows.Sum(w => w.Rows != null ? w.Rows.Count(r => r.Attention && !r.ApprovalFlag) : 0) +
                           " 后台运行=" + snapshot.Windows.Sum(w => w.Rows != null ? w.Rows.Count(r => r.InProgress) : 0) +
                           " 确认卡=" + snapshot.Windows.Sum(w => w.Cards.Count) +
                           " 自动继续候选=" + snapshot.Windows.Count(w => w.ContinuePrompt != null)
