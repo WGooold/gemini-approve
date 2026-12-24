@@ -62,6 +62,7 @@ namespace GeminiApprove
                 Tuple.Create<string, Action>("switchBack=false preserves empty-visit backoff ladder & restores origin on false alarms", EmptyVisitBackoffAndFalseAlarmReturn),
                 Tuple.Create<string, Action>("ask_question mutes while blue-dot persists & unmutes on fast <2.75s replies without deadlock", HumanQuestionMuteAndFastReplyUnmute),
                 Tuple.Create<string, Action>("active trips & verifications survive missing-hwnd and unobserved-window UIA blips", ActiveStateWindowGraceAndUnobservedSurvival),
+                Tuple.Create<string, Action>("auto-continue enforces 30-min (1800s) run floor & rejects human-prerequisite prompts", AutoContinueEnforces30MinFloorAndRejectsHumanPrerequisites),
                 Tuple.Create<string, Action>("spinner pixel tracker resists 45ms bursts, selection bg tint shifts, and unbounded hover", SpinnerPixelTrackerSimulation),
                 Tuple.Create<string, Action>("adaptive minRunSeconds uses bounded sliding-window median", AdaptiveMinRunThreshold)
             };
@@ -81,6 +82,8 @@ namespace GeminiApprove
             var m = new ApprovalMachine(new MachineOptions
             {
                 AutoContinue = true,
+                ContinueMinRunSeconds = 0.0,
+                ContinueMaxMinRunSeconds = 0.0,
                 ContinueMessage = "继续",
                 ContinueCooldown = 20.0,
                 ContinueMaxConsecutive = 2
@@ -307,7 +310,9 @@ namespace GeminiApprove
             {
                 Follow = true,
                 SwitchBack = true,
-                AutoContinue = true
+                AutoContinue = true,
+                ContinueMinRunSeconds = 0.0,
+                ContinueMaxMinRunSeconds = 0.0
             });
 
             m.Tick(Snap(MakeWindow(selected: SourceConv, attention: true)), 0.0, d);
@@ -574,18 +579,109 @@ namespace GeminiApprove
             Check(att && !spin, "detects blue attention dot and clears spinner");
         }
 
+        private static void AutoContinueEnforces30MinFloorAndRejectsHumanPrerequisites()
+        {
+            var policy = new LabelPolicy();
+            policy.AutoContinue.Enabled = true;
+
+            // 1. Human-prerequisite prompts ("先勾选/打开 XXX，然后回复“继续”") and @MCP capsule requests MUST NOT match!
+            Check(!policy.AutoContinue.MatchesContinuePrompt(new List<string>
+            {
+                "解除阻塞方式（二选一）：",
+                "1. 在当前对话中重新勾选/挂载 Orbis Workstation MCP（或确认 Mac mini 上 Orbis Host 的 MCP 授权未暂停），然后回复“继续”，我即可直接在 Mac mini 上运行并修绿测试。"
+            }), "rejects MCP mount prerequisite '然后回复“继续”'");
+
+            Check(!policy.AutoContinue.MatchesContinuePrompt(new List<string>
+            {
+                "在 Mac mini 上打开 系统设置 → 通用 → 共享 → 远程登录 → 打开「允许远程用户完全磁盘访问」。打开后直接回复“继续”，我就能立刻通过 SSH 跑测试。"
+            }), "rejects system settings prerequisite '打开后直接回复“继续”'");
+
+            Check(!policy.AutoContinue.MatchesContinuePrompt(new List<string>
+            {
+                "1. 让我继续自动跑完测试、热更新与 Git 提交：直接回复 @Orbis MCC 继续（输入 @ 点选弹出菜单里的 Orbis MCC 胶囊即可）。"
+            }), "rejects @MCP mention reply requirement");
+
+            // 2. Real multi-item closing summary where step-limit header is ~500 chars above final '回复“继续”' MUST match!
+            Check(policy.AutoContinue.MatchesContinuePrompt(new List<string>
+            {
+                "### 待执行的最后收尾动作（本轮步数已达上限，下一条消息输入“继续”即可自动跑完并提交）",
+                "1. 同步单测与构建产物：将正则修正同步至工作树，并移除跨平台符号引用后重跑 swift test 与 Android 单测（首次分发包已完成下载）。",
+                "2. 热更新本地运行环境：执行 npm run build，将编译后的产物同步至运行目录，并保留现有配置更新浏览器扩展目录（随后刷新并重启即可生效）。",
+                "3. 独立终审与 Git 提交：执行独立代码审查确认零可达缺陷后提交至特性分支并推送归档。",
+                "回复“继续”即可立即完成上述最后构建部署、双端测试收敛与提交。"
+            }), "accepts real step-limit header ~500 chars above closing continuation instruction");
+
+            // 3. Default MachineOptions MUST enforce >= 1800s (30 minutes) observed run duration on ALL auto-continues!
+            var d = new Delay { Press = 0.4, Navigation = 0.4, SendContinue = 0.5 };
+            var m = new ApprovalMachine(new MachineOptions
+            {
+                Follow = true,
+                SwitchBack = false,
+                AutoContinue = true
+            });
+            Check(Math.Abs(m.EffectiveMinRunSeconds - 1800.0) < 0.01, "default minRunSeconds floor is 1800s (30 min)");
+
+            var fgScope = new Scope(1, SourceConv);
+            var fgPrompt = new ContinuePrompt(fgScope, new List<string> { "本轮步数已达上限，请直接回复「继续」。" });
+
+            // 3a. 195s (3m15s) foreground run (< 30 min) MUST NOT trigger auto-continue!
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 0.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt)), 195.0, d);
+            Check(m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt)), 196.0, d).Action == null,
+                "195s (<30min) foreground run never auto-sends continue");
+
+            // 3b. 1790s (29m50s) background run (< 30 min) visited via Attention MUST NOT trigger auto-continue (mutes & returns instead)!
+            var bgScope = new Scope(1, TargetConv);
+            var bgPrompt = new ContinuePrompt(bgScope, new List<string> { "本轮步数已达上限，请直接回复「继续」。" });
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: true)), 200.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 1990.0, d); // 1790s < 1800s
+            Step navShort = m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 1990.6, d);
+            Check(navShort.Action != null && navShort.Action.Kind == ActionKind.Navigate, "peeks background attention row");
+            m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: false, continuePrompt: bgPrompt)), 1991.0, d);
+            Step noSendShort = m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: false, continuePrompt: bgPrompt)), 1992.5, d);
+            Check(noSendShort.Action == null && m.MutedConversations.Contains(TargetConv),
+                "1790s (<30min) background run does not send continue and mutes cleanly");
+            Step retShort = m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: false, continuePrompt: bgPrompt)), 1992.7, d);
+            Check(retShort.Action != null && retShort.Action.Navigation.Returning, "returns to Origin immediately");
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: false)), 1993.1, d);
+
+            // 3c. Genuine 2100s (35m >= 30m) run DOES trigger auto-continue!
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 2000.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt)), 4100.0, d); // 2100s >= 1800s
+            Step sendLong = m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt)), 4100.7, d);
+            Check(sendLong.Action != null && sendLong.Action.Kind == ActionKind.SendContinue,
+                "2100s (>=30min) run dispatches SendContinue on real step-limit prompt");
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 4101.0, d);
+            Step doneLong = m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 4101.4, d);
+            Check(doneLong.RecordedContinueRun.HasValue && doneLong.RecordedContinueRun.Value >= 2099.0,
+                "records >=30min step-limit duration sample");
+
+            // 3d. If a 2000s run finishes normally (no prompt) and a subsequent short 3s turn runs,
+            //     Turn 2 MUST NOT inherit Turn 1's 2000s duration!
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 5000.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false)), 7000.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false)), 7005.0, d); // finalizes 2000s normal run
+            // New short 3s turn starts at 7100 and ends at 7103:
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 7100.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 7102.0, d);
+            var fgPrompt2 = new ContinuePrompt(fgScope, new List<string> { "已达到最大步数，请回复“继续”。" });
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt2)), 7103.0, d);
+            Check(m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt2)), 7104.0, d).Action == null,
+                "short subsequent turn clears prior turn's 30-min duration record");
+        }
+
         private static void AdaptiveMinRunThreshold()
         {
             var stats = new ContinueTimingStats
             {
-                FloorSeconds = 180.0,
-                CeilingSeconds = 900.0,
+                FloorSeconds = 1800.0,
+                CeilingSeconds = 3600.0,
                 Ratio = 0.5,
                 MinSamples = 5,
                 WindowSize = 20
             };
-            foreach (double s in new[] { 400.0, 420.0, 500.0, 520.0, 600.0 }) stats.Record(s);
-            Check(Math.Abs(stats.EffectiveMinRunSeconds - 250.0) < 0.01, "50% of 500s median = 250s");
+            foreach (double s in new[] { 4000.0, 4200.0, 4600.0, 5000.0, 5400.0 }) stats.Record(s);
+            Check(Math.Abs(stats.EffectiveMinRunSeconds - 2300.0) < 0.01, "50% of 4600s median = 2300s (bounded in 1800..3600s)");
         }
     }
 }

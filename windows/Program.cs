@@ -485,11 +485,12 @@ namespace GeminiApprove
             return null;
         }
 
-        private static void LoadContinueStats(string path, out List<double> samples, out List<string> mutedConversations)
+        private static void LoadContinueStats(string path, double minRunFloor, out List<double> samples, out List<string> mutedConversations)
         {
             samples = new List<double>();
             mutedConversations = new List<string>();
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            double minValid = Math.Max(1.0, minRunFloor);
             try
             {
                 string json = File.ReadAllText(path, Encoding.UTF8);
@@ -501,7 +502,7 @@ namespace GeminiApprove
                     {
                         foreach (double s in stats.samples)
                         {
-                            if (!double.IsNaN(s) && !double.IsInfinity(s) && s > 0)
+                            if (!double.IsNaN(s) && !double.IsInfinity(s) && s >= minValid)
                                 samples.Add(s);
                         }
                     }
@@ -568,7 +569,7 @@ namespace GeminiApprove
         {
             List<double> initialSamples;
             List<string> initialMuted;
-            LoadContinueStats(options.StatsPath, out initialSamples, out initialMuted);
+            LoadContinueStats(options.StatsPath, options.Machine.ContinueMinRunSeconds, out initialSamples, out initialMuted);
             var machine = new ApprovalMachine(options.Machine, initialSamples, initialMuted);
             UiaSession session = null;
             string lastStatus = "";

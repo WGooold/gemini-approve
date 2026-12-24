@@ -43,11 +43,11 @@ namespace GeminiApprove
         };
 
         private static readonly Regex ExplicitReplyContinueRegex = new Regex(
-            @"(?:请|直接|只需)(?:再)?(?:回复|回一句|发送|输入)(?:一句)?[\s\""'“”「」『』`*]*(@[A-Za-z0-9_\-\.\u4e00-\u9fff ]{1,48}?[\s\""'“”「」『』`*]+)?继续(?:即可|就行|以继续|[""'”」』`*\s，,。！!：:]|$)",
+            @"(?:请|直接|只需)(?:再)?(?:回复|回一句|发送|输入)(?:一句)?[\s\""'“”「」『』`*]*继续(?:即可|就行|以继续|[""'”」』`*\s，,。！!：:]|$)",
             RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
         private static readonly Regex ExplicitReplyContinueEnRegex = new Regex(
-            @"\b(?:please\s+)(?:reply|say|type|send)(?:\s+with)?[\s\""'`*]+(@[A-Za-z0-9_\-\. ]{1,48}?[\s\""'`*]+)?continue\b",
+            @"\b(?:please\s+)(?:reply|say|type|send)(?:\s+with)?[\s\""'`*]+continue\b",
             RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
         private static readonly Regex NonReplyQuotedLiteralRegex = new Regex(
@@ -57,6 +57,18 @@ namespace GeminiApprove
         private static readonly Regex MetaFeatureMentionRegex = new Regex(
             @"(?:(?:没发现|未发现|没有|并未|不会|是否|有没有|如果|若|当|防|避免)[^，。！？\r\n]{0,14}(?:步数|步骤|单轮|轮次|工具调用|调用)(?:上限|限制|触顶|过多))|(?:(?:步数|步骤|单轮|轮次|工具调用|调用)(?:上限|限制|触顶)(?:监测|检测|自动|功能|逻辑|规则|配置|词表|匹配|移植|代码|问题|提示|检查|判定|触发|误触|样本|耗时|阈值|时))|(?:(?:已|曾|不会|并未|不要|不用|无需|避免|防止|误|自动)(?:误|自动|重复)?(?:回复|回一句|发送|输入)(?:一句)?[\s\""'“”「」『』`*]*继续[\s\""'“”「」『』`*]*)",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex HumanPrerequisiteContinueRegex = new Regex(
+            @"(?:(?:然后|之后|完成后|开启后|打开后|勾选后|挂载后|授权后|配置后|重启后|连接后|登录后|修改后|设置后|安装后|启用后|添加后|刷新后)|(?:(?:打开|开启|勾选|挂载|启用|配置|设置|授权|连接|重启|安装|刷新)[^。！？\r\n]{0,36}?后)|\b(?:then|afterwards)\b|\bafter\s+[A-Za-z0-9_\-\s]{1,32}?\b)[\s，,]*?(?:请|直接|只需|再)*(?:回复|回一句|发送|输入|\breply\b|\bsay\b|\btype\b|\bsend\b)(?:[\s一句with]*?)[\s\""'“”「」『』`*]*?(?:继续|\bcontinue\b)[\s\""'“”「」『』`*]*",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+        private static readonly Regex MentionReplyContinueRegex = new Regex(
+            @"(?:请|直接|只需|再)*(?:回复|回一句|发送|输入|\breply\b|\bsay\b|\btype\b|\bsend\b)(?:[\s一句with]*?)[\s\""'“”「」『』`*]*@[A-Za-z0-9_\-\.\u4e00-\u9fff ]{1,48}?[\s\""'“”「」『』`*]+(?:继续|\bcontinue\b)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+        private static readonly Regex LimitReasonRegex = new Regex(
+            @"(?:(?:步数|步骤|单轮|轮次|工具调用|调用次数|操作次数|输出|篇幅|字数|长度)(?:已达|达到|即将|触顶|上限|限制|过多|超限))|(?:达到最大(?:步数|步骤|轮次|调用))|\b(?:step|turn|iteration|tool[\s\-]*call|output|length|token)\s+limit\b|\b(?:maximum\s+number\s+of\s+steps|max\s+steps|too\s+many\s+steps)\b",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
         private static readonly Regex ContinuationCueRegex = new Regex(
             @"(?:继续|接着|下一轮|\bcontinue\b|\bresume\b|\bnext\s+turn\b)",
@@ -119,6 +131,16 @@ namespace GeminiApprove
             return s.Substring(s.Length - maxChars);
         }
 
+        private static string SanitizeContinueText(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            string s = NonReplyQuotedLiteralRegex.Replace(raw, " ");
+            s = MetaFeatureMentionRegex.Replace(s, " ");
+            s = MentionReplyContinueRegex.Replace(s, " ");
+            s = HumanPrerequisiteContinueRegex.Replace(s, " ");
+            return s;
+        }
+
         public bool MatchesContinuePrompt(IList<string> lines)
         {
             if (!Enabled || lines == null || lines.Count == 0) return false;
@@ -126,13 +148,42 @@ namespace GeminiApprove
             string rawJoined = NormalizeTextForMatch(string.Join("\n", lines));
             if (string.IsNullOrWhiteSpace(rawJoined)) return false;
 
-            string tailRaw = TailSlice(rawJoined.Trim(), 360);
-            string sanitized = NonReplyQuotedLiteralRegex.Replace(tailRaw, " ");
-            sanitized = MetaFeatureMentionRegex.Replace(sanitized, " ");
+            string trimmed = rawJoined.Trim();
 
+            // 1. Require a genuine step / turn / tool-call / output-length limit reason in the closing 1000 chars.
+            //    Bare "然后回复“继续”" / "打开后直接回复“继续”" instructions waiting on user actions have no limit reason.
+            string limitWindow = SanitizeContinueText(TailSlice(trimmed, 1000));
+            string limitSpace = Regex.Replace(limitWindow, @"\s+", " ").Trim();
+            string limitCompact = CollapseCjkInlineBreaks(limitWindow);
+            string limitAsciiQuotes = limitCompact.Replace('“', '"').Replace('”', '"');
+
+            bool hasLimitReason = LimitReasonRegex.IsMatch(limitSpace) ||
+                                  LimitReasonRegex.IsMatch(limitCompact);
+            if (!hasLimitReason && MatchPhrases != null)
+            {
+                for (int i = 0; i < MatchPhrases.Count; i++)
+                {
+                    string phrase = NormalizeTextForMatch(MatchPhrases[i]);
+                    if (string.IsNullOrEmpty(phrase)) continue;
+                    if (ExplicitReplyPhraseKeywordRegex.IsMatch(phrase)) continue;
+
+                    string phraseAsciiQuotes = phrase.Replace('“', '"').Replace('”', '"');
+                    if (limitWindow.IndexOf(phrase, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        limitSpace.IndexOf(phrase, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        limitCompact.IndexOf(phrase, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        limitAsciiQuotes.IndexOf(phraseAsciiQuotes, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        hasLimitReason = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasLimitReason) return false;
+
+            // 2. Require an active, non-prerequisite, non-@MCP continuation cue in the closing 360 chars.
+            string sanitized = SanitizeContinueText(TailSlice(trimmed, 360));
             string spaceJoined = Regex.Replace(sanitized, @"\s+", " ").Trim();
             string cjkCompact = CollapseCjkInlineBreaks(sanitized);
-            string asciiQuoteNormalized = cjkCompact.Replace('“', '"').Replace('”', '"');
 
             if (ExplicitReplyContinueRegex.IsMatch(spaceJoined) ||
                 ExplicitReplyContinueRegex.IsMatch(cjkCompact) ||
@@ -141,32 +192,8 @@ namespace GeminiApprove
                 return true;
             }
 
-            bool hasContinuationCue = ContinuationCueRegex.IsMatch(spaceJoined) ||
-                                      ContinuationCueRegex.IsMatch(cjkCompact);
-
-            if (MatchPhrases != null)
-            {
-                for (int i = 0; i < MatchPhrases.Count; i++)
-                {
-                    string phrase = NormalizeTextForMatch(MatchPhrases[i]);
-                    if (string.IsNullOrEmpty(phrase)) continue;
-
-                    if (!hasContinuationCue && !ExplicitReplyPhraseKeywordRegex.IsMatch(phrase))
-                        continue;
-
-                    string phraseAsciiQuotes = phrase.Replace('“', '"').Replace('”', '"');
-
-                    if (sanitized.IndexOf(phrase, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        spaceJoined.IndexOf(phrase, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        cjkCompact.IndexOf(phrase, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        asciiQuoteNormalized.IndexOf(phraseAsciiQuotes, StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        return true;
-                    }
-                }
-            }
-
-            return false;
+            return ContinuationCueRegex.IsMatch(spaceJoined) ||
+                   ContinuationCueRegex.IsMatch(cjkCompact);
         }
 
         public static string ButtonLabel(string value)

@@ -10,8 +10,8 @@ namespace GeminiApprove
         public int WindowSize = 20;
         public int MinSamples = 5;
         public double Ratio = 0.5;
-        public double FloorSeconds = 180.0;
-        public double CeilingSeconds = 900.0;
+        public double FloorSeconds = 1800.0;
+        public double CeilingSeconds = 3600.0;
 
         public double EffectiveMinRunSeconds
         {
@@ -57,9 +57,9 @@ namespace GeminiApprove
         public bool CheckOnComplete = false;
         public double CompletionConfirmSeconds = 4.5;
         public double[] EmptyVisitLadder = new[] { 120.0, 600.0, 1800.0 };
-        public double ContinueMinRunSeconds = 180.0;
+        public double ContinueMinRunSeconds = 1800.0;
         public bool ContinueAdaptiveMinRun = true;
-        public double ContinueMaxMinRunSeconds = 900.0;
+        public double ContinueMaxMinRunSeconds = 3600.0;
         public double ContinueAdaptiveRatio = 0.5;
         public int ContinueAdaptiveMinSamples = 5;
         public int ContinueAdaptiveWindow = 20;
@@ -243,6 +243,7 @@ namespace GeminiApprove
         private const double RefreshBudget = 15.0;
         private const double VerificationBudget = 12.0;
         private const double ConsecutiveResetWindow = 600.0;
+        private const double LastRunRetentionSeconds = 7200.0;
         public const double WindowCloseGraceSeconds = 15.0;
         private const double MutedAttentionClearSeconds = 15.0;
         private const double MutedSelectedClearSeconds = 1.0;
@@ -685,7 +686,8 @@ namespace GeminiApprove
                                 if (_lastRunDuration.TryGetValue(scope, out lastRun))
                                 {
                                     _lastRunDuration.Remove(scope);
-                                    if (now - lastRun.EndedAt <= 180.0)
+                                    if (now - lastRun.EndedAt <= LastRunRetentionSeconds &&
+                                        lastRun.Duration >= Math.Max(1.0, _options.ContinueMinRunSeconds))
                                     {
                                         _timingStats.Record(lastRun.Duration);
                                         recorded = lastRun.Duration;
@@ -942,7 +944,7 @@ namespace GeminiApprove
                             {
                                 bool stoppedWithoutCard = trip.SawHumanPrompt ||
                                     (targetReadable && w.Complete &&
-                                     !w.IsGenerating && w.Cards.Count == 0 && w.ContinuePrompt == null);
+                                     !w.IsGenerating && w.Cards.Count == 0 && NextContinue(w, now) == null);
                                 if (stoppedWithoutCard)
                                 {
                                     MuteConversation(trip.Target.Conversation, trip.SawHumanPrompt || (targetReadable && w.HasHumanPrompt));
@@ -1186,6 +1188,26 @@ namespace GeminiApprove
             return null;
         }
 
+        public double GetObservedRunDuration(Scope scope, double now)
+        {
+            if (scope == null) return 0.0;
+            double activeDur = 0.0;
+            double startedAt;
+            if (_runningSince.TryGetValue(scope, out startedAt))
+            {
+                double inactiveAt;
+                double endRef = _inactiveSince.TryGetValue(scope, out inactiveAt) ? inactiveAt : now;
+                activeDur = Math.Max(0.0, endRef - startedAt);
+            }
+            double lastDur = 0.0;
+            RunDurationRecord lastRec;
+            if (_lastRunDuration.TryGetValue(scope, out lastRec) && now - lastRec.EndedAt <= LastRunRetentionSeconds)
+            {
+                lastDur = lastRec.Duration;
+            }
+            return Math.Max(activeDur, lastDur);
+        }
+
         private ContinueIntent NextContinue(WindowView w, double now)
         {
             if (!_options.AutoContinue || string.IsNullOrEmpty(_options.ContinueMessage)) return null;
@@ -1193,6 +1215,12 @@ namespace GeminiApprove
             if (scope == null || w.Cards.Count > 0 || w.IsGenerating || !w.ComposerEmpty) return null;
             ContinuePrompt prompt = w.ContinuePrompt;
             if (prompt == null || prompt.Scope != scope) return null;
+
+            double requiredMinRun = Math.Max(0.0, EffectiveMinRunSeconds);
+            if (requiredMinRun > 0.0 && GetObservedRunDuration(scope, now) < requiredMinRun)
+            {
+                return null;
+            }
 
             double after;
             if (_continueAfter.TryGetValue(scope, out after) && now < after) return null;
@@ -1307,7 +1335,7 @@ namespace GeminiApprove
                 _runningSince.Remove(k);
             foreach (Scope k in _inactiveSince.Keys.Where(k => !open.Contains(k.Window)).ToList())
                 _inactiveSince.Remove(k);
-            foreach (Scope k in _lastRunDuration.Keys.Where(k => !open.Contains(k.Window) || now - _lastRunDuration[k].EndedAt > 180.0).ToList())
+            foreach (Scope k in _lastRunDuration.Keys.Where(k => !open.Contains(k.Window) || now - _lastRunDuration[k].EndedAt > LastRunRetentionSeconds).ToList())
                 _lastRunDuration.Remove(k);
             _pendingCompletionChecks.RemoveAll(s => !open.Contains(s.Window));
 
@@ -1332,10 +1360,10 @@ namespace GeminiApprove
                         {
                             _runningSince[scope] = now;
                         }
-                        else if (now - activeStart >= 5.0)
+                        else if ((_state != StateKind.VerifyingContinue && now - activeStart >= 1.0) || now - activeStart >= 5.0)
                         {
                             // Clear any unconsumed duration record from an earlier normal turn once a new turn
-                            // is sustainably underway (well past VerifyingContinue's 0.30s confirmation window).
+                            // is underway (preserving it during VerifyingContinue's 0.30s confirmation window).
                             _lastRunDuration.Remove(scope);
                         }
                         _inactiveSince.Remove(scope);
@@ -1431,6 +1459,10 @@ namespace GeminiApprove
                         if (elapsed >= 10.0)
                         {
                             _lastRunDuration[scope] = new RunDurationRecord { Duration = elapsed, EndedAt = now };
+                        }
+                        else
+                        {
+                            _lastRunDuration.Remove(scope);
                         }
                         if (_options.AutoContinue && _options.CheckOnComplete &&
                             elapsed >= EffectiveMinRunSeconds &&

@@ -152,9 +152,9 @@
     ],
     "checkOnComplete": false,
     "completionConfirmSeconds": 4.5,
-    "minRunSeconds": 180,
+    "minRunSeconds": 1800,
     "adaptiveMinRun": true,
-    "maxMinRunSeconds": 900,
+    "maxMinRunSeconds": 3600,
     "adaptiveRatio": 0.5,
     "adaptiveMinSamples": 5,
     "adaptiveWindow": 20

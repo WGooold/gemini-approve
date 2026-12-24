@@ -59,6 +59,14 @@ if (-not (Test-Path $CfgDst)) {
             $autoProp.Value.checkOnComplete = $false
             $cfgChanged = $true
         }
+        if ($null -eq $autoProp.Value.PSObject.Properties['minRunSeconds'] -or [double]$autoProp.Value.minRunSeconds -lt 1800) {
+            $autoProp.Value | Add-Member -Force -NotePropertyName 'minRunSeconds' -NotePropertyValue 1800
+            $cfgChanged = $true
+        }
+        if ($null -eq $autoProp.Value.PSObject.Properties['maxMinRunSeconds'] -or [double]$autoProp.Value.maxMinRunSeconds -lt 3600) {
+            $autoProp.Value | Add-Member -Force -NotePropertyName 'maxMinRunSeconds' -NotePropertyValue 3600
+            $cfgChanged = $true
+        }
     }
 
     if ($cfgChanged) {
