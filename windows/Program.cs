@@ -56,6 +56,7 @@ namespace GeminiApprove
         public List<double> followDelay { get; set; }
         public bool? follow { get; set; }
         public bool? switchBack { get; set; }
+        public double? followMinRunSeconds { get; set; }
         public double? followCooldown { get; set; }
         public double? followIdleBackoff { get; set; }
         public string windowlessRecovery { get; set; }
@@ -96,6 +97,7 @@ namespace GeminiApprove
             if (cfg.followDelay != null) FollowDelay = cfg.followDelay.ToArray();
             if (cfg.follow.HasValue) Machine.Follow = cfg.follow.Value;
             if (cfg.switchBack.HasValue) Machine.SwitchBack = cfg.switchBack.Value;
+            if (cfg.followMinRunSeconds.HasValue) Machine.FollowMinRunSeconds = cfg.followMinRunSeconds.Value;
             if (cfg.followCooldown.HasValue) Machine.FollowCooldown = cfg.followCooldown.Value;
             if (cfg.followIdleBackoff.HasValue) Machine.FollowIdleBackoff = cfg.followIdleBackoff.Value;
 
@@ -188,6 +190,12 @@ namespace GeminiApprove
                     case "--deny":
                         Policy.Deny.AddRange(NextValue(args, ref i, arg).Split(','));
                         break;
+                    case "--follow-min-run":
+                        double fmr;
+                        if (!double.TryParse(NextValue(args, ref i, arg), NumberStyles.Float, CultureInfo.InvariantCulture, out fmr))
+                            throw new ArgumentException(arg + " 需要秒数");
+                        Machine.FollowMinRunSeconds = fmr;
+                        break;
                     case "--follow-cooldown":
                         double cd;
                         if (!double.TryParse(NextValue(args, ref i, arg), NumberStyles.Float, CultureInfo.InvariantCulture, out cd))
@@ -225,6 +233,7 @@ namespace GeminiApprove
 
             double[] durations = new[]
             {
+                Machine.FollowMinRunSeconds,
                 Machine.FollowCooldown,
                 Machine.FollowIdleBackoff,
                 Machine.ContinueCooldown,
@@ -727,6 +736,7 @@ namespace GeminiApprove
                            " UIAObserver=" + session.Observing +
                            " dry-run=" + options.Machine.DryRun +
                            " follow=" + options.Machine.Follow +
+                           " follow-min-run=" + (int)options.Machine.FollowMinRunSeconds + "s" +
                            " switch-back=" + options.Machine.SwitchBack +
                            " auto-continue=" + options.Machine.AutoContinue +
                            " min-run=" + (int)machine.EffectiveMinRunSeconds + "s" + sampleInfo +
@@ -837,6 +847,7 @@ namespace GeminiApprove
             Console.WriteLine("  --once               确认一次卡片消失或自动继续后退出");
             Console.WriteLine("  --verbose            打印详细快照与耗时日志");
             Console.WriteLine("  --no-follow          不自动切到「需要注意」会话");
+            Console.WriteLine("  --follow-min-run <s> 后台会话至少运行 s 秒才允许自动切入（默认：1800）");
             Console.WriteLine("  --no-switch-back     处理后不切回原会话");
             Console.WriteLine("  --auto-continue      启用步数上限自动发送「继续」");
             Console.WriteLine("  --no-auto-continue   禁用步数上限自动发送「继续」");

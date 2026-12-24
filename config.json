@@ -63,6 +63,7 @@
   ],
   "follow": true,
   "switchBack": false,
+  "followMinRunSeconds": 1800,
   "followCooldown": 120,
   "followIdleBackoff": 600,
   "windowlessRecovery": "hide",

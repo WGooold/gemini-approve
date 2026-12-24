@@ -46,6 +46,10 @@ if (-not (Test-Path $CfgDst)) {
         $existingObj.intervalMs = $defaultObj.intervalMs
         $cfgChanged = $true
     }
+    if ($null -eq $existingObj.PSObject.Properties['followMinRunSeconds']) {
+        $existingObj | Add-Member -Force -NotePropertyName 'followMinRunSeconds' -NotePropertyValue $defaultObj.followMinRunSeconds
+        $cfgChanged = $true
+    }
     $autoProp = $existingObj.PSObject.Properties['autoContinue']
     if ($null -eq $autoProp -or $null -eq $autoProp.Value -or $autoProp.Value -isnot [PSCustomObject]) {
         $existingObj | Add-Member -Force -NotePropertyName 'autoContinue' -NotePropertyValue $defaultObj.autoContinue

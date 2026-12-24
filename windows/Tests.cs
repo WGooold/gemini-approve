@@ -310,6 +310,7 @@ namespace GeminiApprove
             var m = new ApprovalMachine(new MachineOptions
             {
                 Follow = true,
+                FollowMinRunSeconds = 0.0,
                 SwitchBack = true,
                 AutoContinue = true,
                 ContinueMinRunSeconds = 0.0,
@@ -365,6 +366,7 @@ namespace GeminiApprove
             var m = new ApprovalMachine(new MachineOptions
             {
                 Follow = true,
+                FollowMinRunSeconds = 0.0,
                 SwitchBack = false,
                 FollowCooldown = 120.0,
                 FollowIdleBackoff = 600.0,
@@ -404,6 +406,7 @@ namespace GeminiApprove
             var m = new ApprovalMachine(new MachineOptions
             {
                 Follow = true,
+                FollowMinRunSeconds = 0.0,
                 SwitchBack = false,
                 AutoContinue = true
             });
@@ -480,6 +483,7 @@ namespace GeminiApprove
             var m = new ApprovalMachine(new MachineOptions
             {
                 Follow = true,
+                FollowMinRunSeconds = 0.0,
                 SwitchBack = false,
                 AutoContinue = true
             });
@@ -631,43 +635,98 @@ namespace GeminiApprove
             Check(m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt)), 196.0, d).Action == null,
                 "195s (<30min) foreground run never auto-sends continue");
 
-            // 3b. 1790s (29m50s) background run (< 30 min) visited via Attention MUST NOT trigger auto-continue (mutes & returns instead)!
+            // 3b. 1790s (29m50s < 30 min) background run that lights up Attention MUST NOT EVEN SWITCH TABS,
+            //     AND sitting unread with a blue dot for another 40 minutes (idle wall clock > 69 min!) MUST NOT mature into >=30min!
             var bgScope = new Scope(1, TargetConv);
             var bgPrompt = new ContinuePrompt(bgScope, new List<string> { "本轮步数已达上限，请直接回复「继续」。" });
             m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: true)), 200.0, d);
-            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 1990.0, d); // 1790s < 1800s
-            Step navShort = m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 1990.6, d);
-            Check(navShort.Action != null && navShort.Action.Kind == ActionKind.Navigate, "peeks background attention row");
-            m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: false, continuePrompt: bgPrompt)), 1991.0, d);
-            Step noSendShort = m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: false, continuePrompt: bgPrompt)), 1992.5, d);
-            Check(noSendShort.Action == null && m.MutedConversations.Contains(TargetConv),
-                "1790s (<30min) background run does not send continue and mutes cleanly");
-            Step retShort = m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: false, continuePrompt: bgPrompt)), 1992.7, d);
-            Check(retShort.Action != null && retShort.Action.Navigation.Returning, "returns to Origin immediately");
-            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: false)), 1993.1, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 1990.0, d); // 1790s active < 1800s
+            Step noNavShort = m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 1990.6, d);
+            Check(noNavShort.Action == null, "1790s (<30min) background run never switches tabs on blue dot");
+            Check(m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 4400.0, d).Action == null &&
+                  Math.Abs(m.GetObservedRunDuration(bgScope, 4400.0) - 1790.0) < 0.01,
+                "idle unread blue dot freezes run duration at 1790s and never hijacks screen 40min later");
 
-            // 3c. Genuine 2100s (35m >= 30m) run DOES trigger auto-continue!
-            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 2000.0, d);
-            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt)), 4100.0, d); // 2100s >= 1800s
-            Step sendLong = m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt)), 4100.7, d);
+            // If a brand-new user prompt starts on TargetConv WITHOUT any approval card (e.g. sent from mobile/web or fast-pasted
+            // between polls after sitting unread on blue dot!), it MUST reset _runningSince to 0s rather than inheriting 1790s:
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: true)), 4405.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 4465.0, d); // new 60s turn < 1800s!
+            Check(m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 4465.7, d).Action == null &&
+                  Math.Abs(m.GetObservedRunDuration(bgScope, 4465.7) - 60.0) < 0.01,
+                "new 60s prompt after unread 1790s turn resets stopwatch to 60s instead of leaking 1790+60=1850s");
+
+            // Whereas if TargetConv ran 60s (4405..4465), paused on a REAL confirmation card that was viewed & approved at 4500,
+            // and then ran another 1760s (4501..6261 -> 60s + 1760s = 1820s active >= 1800s, excluding the 36s card wait!),
+            // it DOES preserve pre-card active duration and allows Follow:
+            var bgCardId = new CardID(bgScope, new List<string> { "Allow Orbis WIN tool execution?" });
+            var bgCard = new CardView { Id = bgCardId, Approval = new Approval(bgCardId, "在此对话中允许") };
+            m.Tick(Snap(MakeWindow(selected: TargetConv, cards: new List<CardView> { bgCard })), 4500.0, d);
+            Step bgCardPress = m.Tick(Snap(MakeWindow(selected: TargetConv, cards: new List<CardView> { bgCard })), 4500.6, d);
+            Check(bgCardPress.Action != null && bgCardPress.Action.Kind == ActionKind.Press,
+                "clicking into paused <30min background chat immediately auto-approves its visible card");
+            m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: true)), 4501.0, d);
+            m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: true)), 4501.5, d);
+            // User switches back to SourceConv while TargetConv runs 1760s more (total active = 60 + 1760 = 1820s >= 1800s):
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: true)), 4502.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 6261.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 6261.1, d);
+            Step navLongBg = m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 6261.7, d);
+            Check(navLongBg.Action != null && navLongBg.Action.Kind == ActionKind.Navigate && navLongBg.Action.Navigation.To == TargetConv,
+                "1820s (60s pre-card + 1760s post-card >=30min active) background run IS allowed to switch tabs");
+            m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: false)), 6262.0, d); // normal finished reply (no card, no prompt)
+            m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: false)), 6263.5, d); // mutes & consumes 1820s duration
+            Step retAfterNormal = m.Tick(Snap(MakeWindow(selected: TargetConv, isGenerating: false)), 6263.7, d);
+            Check(retAfterNormal.Action != null && retAfterNormal.Action.Navigation.Returning, "returns to Origin");
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: false)), 6264.1, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, attention: false)), 6280.0, d); // 15s clears mute
+            // Later short 5s background turn on TargetConv (even sitting idle 1800s+ after!) MUST NOT switch tabs:
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: true)), 6285.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 6290.0, d); // 5s < 1800s
+            Check(m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 6290.6, d).Action == null &&
+                  m.Tick(Snap(MakeWindow(selected: SourceConv, targetInProgress: false, attention: true)), 8100.0, d).Action == null,
+                "subsequent 5s background turn never switches tabs immediately or after 30min+ unread idle");
+
+            // 3c. Foreground confirmation card on currently visible conversation STILL clicks immediately (<30min) without switching!
+            var fgCardId = new CardID(fgScope, new List<string> { "Allow Orbis MCC tool execution?" });
+            var fgCard = new CardView { Id = fgCardId, Approval = new Approval(fgCardId, "在此对话中允许") };
+            m.Tick(Snap(MakeWindow(selected: SourceConv, cards: new List<CardView> { fgCard })), 8110.0, d);
+            Step fgPress = m.Tick(Snap(MakeWindow(selected: SourceConv, cards: new List<CardView> { fgCard })), 8110.6, d);
+            Check(fgPress.Action != null && fgPress.Action.Kind == ActionKind.Press,
+                "foreground confirmation card on current visible tab still auto-approves immediately without 30min wait");
+            m.Tick(Snap(MakeWindow(selected: SourceConv)), 8111.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv)), 8111.5, d); // confirms card gone -> returns to Idle
+
+            // 3d. Genuine 2100s (35m >= 30m) run DOES trigger auto-continue!
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 8200.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt)), 10300.0, d); // 2100s >= 1800s
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt)), 10300.1, d);
+            Step sendLong = m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt)), 10300.8, d);
             Check(sendLong.Action != null && sendLong.Action.Kind == ActionKind.SendContinue,
                 "2100s (>=30min) run dispatches SendContinue on real step-limit prompt");
-            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 4101.0, d);
-            Step doneLong = m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 4101.4, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 10301.1, d);
+            Step doneLong = m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 10301.5, d);
             Check(doneLong.RecordedContinueRun.HasValue && doneLong.RecordedContinueRun.Value >= 2099.0,
                 "records >=30min step-limit duration sample");
 
-            // 3d. If a 2000s run finishes normally (no prompt) and a subsequent short 3s turn runs,
-            //     Turn 2 MUST NOT inherit Turn 1's 2000s duration!
-            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 5000.0, d);
-            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false)), 7000.0, d);
-            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false)), 7005.0, d); // finalizes 2000s normal run
-            // New short 3s turn starts at 7100 and ends at 7103:
-            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 7100.0, d);
-            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 7102.0, d);
+            // 3e. If a 2000s run finishes normally (no prompt), neither a subsequent 3s foreground turn
+            //     NOR a sub-poll (<2.75s) background blue dot after switching tabs may inherit Turn 1's 2000s duration!
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 11000.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false)), 13000.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false)), 13005.0, d); // finalizes 2000s normal run on visible tab
+            Check(m.GetObservedRunDuration(fgScope, 13005.0) == 0.0,
+                "normal visible completion clears run duration instead of retaining a 2h poison pill");
+            // User switches to TargetConv, and SourceConv finishes a sub-poll 1s quick reply with blue dot:
+            var srcAttentionWin = MakeWindow(selected: TargetConv, isGenerating: false);
+            srcAttentionWin.Rows[0].Attention = true;
+            m.Tick(Snap(srcAttentionWin), 13010.0, d);
+            Check(m.Tick(Snap(srcAttentionWin), 13010.6, d).Action == null,
+                "sub-poll quick background reply after prior 2000s foreground normal run never switches tabs");
+            // New short 3s foreground turn starts at 13100 and ends at 13103:
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 13100.0, d);
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 13102.0, d);
             var fgPrompt2 = new ContinuePrompt(fgScope, new List<string> { "已达到最大步数，请回复“继续”。" });
-            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt2)), 7103.0, d);
-            Check(m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt2)), 7104.0, d).Action == null,
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt2)), 13103.0, d);
+            Check(m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt2)), 13104.0, d).Action == null,
                 "short subsequent turn clears prior turn's 30-min duration record");
         }
 

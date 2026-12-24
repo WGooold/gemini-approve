@@ -50,6 +50,7 @@ namespace GeminiApprove
         public bool SwitchBack = true;
         public bool DryRun = false;
         public bool Once = false;
+        public double FollowMinRunSeconds = 1800.0;
         public double FollowCooldown = 120.0;
         public double FollowIdleBackoff = 600.0;
 
@@ -275,6 +276,7 @@ namespace GeminiApprove
         private readonly Dictionary<Scope, double> _followClearableAt = new Dictionary<Scope, double>();
         private readonly Dictionary<Scope, double> _runningSince = new Dictionary<Scope, double>();
         private readonly Dictionary<Scope, double> _inactiveSince = new Dictionary<Scope, double>();
+        private readonly HashSet<Scope> _pausedWithCard = new HashSet<Scope>();
         private readonly Dictionary<Scope, RunDurationRecord> _lastRunDuration = new Dictionary<Scope, RunDurationRecord>();
         private readonly List<Scope> _pendingCompletionChecks = new List<Scope>();
         private readonly ContinueTimingStats _timingStats;
@@ -416,6 +418,7 @@ namespace GeminiApprove
             _followClearableAt.Clear();
             _runningSince.Clear();
             _inactiveSince.Clear();
+            _pausedWithCard.Clear();
             _lastRunDuration.Clear();
             _pendingCompletionChecks.Clear();
             _emptyVisits.Clear();
@@ -527,7 +530,7 @@ namespace GeminiApprove
                             double after;
                             bool cooled = !_followAfter.TryGetValue(t, out after) || now >= after;
                             bool muted = _mutedConversations.ContainsKey(r.Id);
-                            return t != origin && r.Actionable && r.Attention && cooled && !muted;
+                            return t != origin && r.Actionable && r.Attention && cooled && !muted && HasMetFollowMinRun(t, now);
                         });
                         if (targetRow != null)
                         {
@@ -735,7 +738,9 @@ namespace GeminiApprove
                                            !string.IsNullOrEmpty(trip.Target.Conversation) &&
                                            _mutedConversations.ContainsKey(trip.Target.Conversation);
                         bool targetEligible = targetRow != null && targetRow.Actionable && !targetMuted &&
-                                              (trip.IsCompletionCheck ? !targetRow.InProgress : targetRow.Attention);
+                                              (trip.IsCompletionCheck
+                                                  ? !targetRow.InProgress
+                                                  : (targetRow.Attention && HasMetFollowMinRun(trip.Target, now)));
                         if (w.Cards.Count > 0 || NextContinue(w, now) != null || !originEligible || !targetEligible)
                         {
                             if (trip.IsCompletionCheck)
@@ -846,9 +851,14 @@ namespace GeminiApprove
                             if (!trip.IsCompletionCheck && !trip.SawCard)
                             {
                                 if (trip.SawHumanPrompt)
+                                {
                                     MuteConversation(trip.Target.Conversation, true);
+                                    ConsumeObservedRunDuration(trip.Target);
+                                }
                                 else
+                                {
                                     RecordEmptyVisit(trip.Target, now);
+                                }
                             }
                             return Finish(trip, "会话已变化，不自动切回");
                         }
@@ -955,6 +965,7 @@ namespace GeminiApprove
                                 if (stoppedWithoutCard)
                                 {
                                     MuteConversation(trip.Target.Conversation, trip.SawHumanPrompt || (targetReadable && w.HasHumanPrompt));
+                                    ConsumeObservedRunDuration(trip.Target);
                                     _followAfter.Remove(trip.Target);
                                     _followClearableAt.Remove(trip.Target);
                                     msg = trip.SawHumanPrompt
@@ -1195,6 +1206,22 @@ namespace GeminiApprove
             return null;
         }
 
+        private void ConsumeObservedRunDuration(Scope scope)
+        {
+            if (scope == null) return;
+            _runningSince.Remove(scope);
+            _inactiveSince.Remove(scope);
+            _pausedWithCard.Remove(scope);
+            _lastRunDuration.Remove(scope);
+        }
+
+        public bool HasMetFollowMinRun(Scope scope, double now)
+        {
+            double required = Math.Max(0.0, _options.FollowMinRunSeconds);
+            if (required <= 0.0) return true;
+            return GetObservedRunDuration(scope, now) >= required;
+        }
+
         public double GetObservedRunDuration(Scope scope, double now)
         {
             if (scope == null) return 0.0;
@@ -1330,6 +1357,7 @@ namespace GeminiApprove
             foreach (Scope k in _emptyVisits.Keys) allTrackedWindows.Add(k.Window);
             foreach (Scope k in _runningSince.Keys) allTrackedWindows.Add(k.Window);
             foreach (Scope k in _inactiveSince.Keys) allTrackedWindows.Add(k.Window);
+            foreach (Scope k in _pausedWithCard) allTrackedWindows.Add(k.Window);
             foreach (Scope k in _lastRunDuration.Keys) allTrackedWindows.Add(k.Window);
             foreach (Scope k in _pendingCompletionChecks) allTrackedWindows.Add(k.Window);
             foreach (Scope k in _continueAfter.Keys) allTrackedWindows.Add(k.Window);
@@ -1385,6 +1413,7 @@ namespace GeminiApprove
                 _runningSince.Remove(k);
             foreach (Scope k in _inactiveSince.Keys.Where(k => !open.Contains(k.Window)).ToList())
                 _inactiveSince.Remove(k);
+            _pausedWithCard.RemoveWhere(k => !open.Contains(k.Window));
             foreach (Scope k in _lastRunDuration.Keys.Where(k => !open.Contains(k.Window) || now - _lastRunDuration[k].EndedAt > LastRunRetentionSeconds).ToList())
                 _lastRunDuration.Remove(k);
             _pendingCompletionChecks.RemoveAll(s => !open.Contains(s.Window));
@@ -1401,16 +1430,41 @@ namespace GeminiApprove
                     if (isSelected)
                     {
                         _pendingCompletionChecks.RemoveAll(s => s == scope);
+                        if (w.Cards.Count > 0) _pausedWithCard.Add(scope);
                     }
                     if (active)
                     {
                         UnmuteConversation(row.Id);
+                        bool hadCardPause = _pausedWithCard.Remove(scope);
                         double activeStart;
                         if (!_runningSince.TryGetValue(scope, out activeStart))
                         {
                             _runningSince[scope] = now;
+                            activeStart = now;
                         }
-                        else if ((_state != StateKind.VerifyingContinue && now - activeStart >= 1.0) || now - activeStart >= 5.0)
+                        else
+                        {
+                            double pausedAt;
+                            if (_inactiveSince.TryGetValue(scope, out pausedAt))
+                            {
+                                double pausedSpan = Math.Max(0.0, now - pausedAt);
+                                if (pausedSpan >= Math.Max(0.0, _options.CompletionConfirmSeconds))
+                                {
+                                    if (hadCardPause)
+                                    {
+                                        activeStart += pausedSpan;
+                                        _runningSince[scope] = activeStart;
+                                    }
+                                    else
+                                    {
+                                        activeStart = now;
+                                        _runningSince[scope] = now;
+                                        _lastRunDuration.Remove(scope);
+                                    }
+                                }
+                            }
+                        }
+                        if ((_state != StateKind.VerifyingContinue && now - activeStart >= 1.0) || now - activeStart >= 5.0)
                         {
                             // Clear any unconsumed duration record from an earlier normal turn once a new turn
                             // is underway (preserving it during VerifyingContinue's 0.30s confirmation window).
@@ -1479,14 +1533,18 @@ namespace GeminiApprove
                         if (!_runningSince.TryGetValue(scope, out startedAt))
                         {
                             _inactiveSince.Remove(scope);
+                            if (!(isSelected && w.Cards.Count > 0)) _pausedWithCard.Remove(scope);
+                            if (_state == StateKind.Idle && isSelected && w.Complete &&
+                                !w.IsGenerating && w.Cards.Count == 0 && w.ContinuePrompt == null)
+                            {
+                                _lastRunDuration.Remove(scope);
+                            }
                             continue;
                         }
 
                         bool visibleStepLimit = isSelected && !w.IsGenerating && w.Cards.Count == 0 && w.ContinuePrompt != null;
-                        bool pausedForApproval = (!isSelected && row.Attention) || (isSelected && w.Cards.Count > 0);
-                        if (!visibleStepLimit && (pausedForApproval || !w.Complete || (!isSelected && !row.Actionable)))
+                        if (!visibleStepLimit && (!w.Complete || (!isSelected && !row.Actionable)))
                         {
-                            _inactiveSince.Remove(scope);
                             continue;
                         }
 
@@ -1497,6 +1555,12 @@ namespace GeminiApprove
                             inactiveStart = now;
                         }
 
+                        bool pausedForApproval = (!isSelected && row.Attention) || (isSelected && w.Cards.Count > 0);
+                        if (!visibleStepLimit && pausedForApproval)
+                        {
+                            continue;
+                        }
+
                         double confirmWindow = visibleStepLimit ? 0.0 : Math.Max(0.0, _options.CompletionConfirmSeconds);
                         if (now - inactiveStart < confirmWindow)
                         {
@@ -1505,8 +1569,11 @@ namespace GeminiApprove
 
                         _inactiveSince.Remove(scope);
                         _runningSince.Remove(scope);
+                        _pausedWithCard.Remove(scope);
                         double elapsed = Math.Max(0.0, inactiveStart - startedAt);
-                        if (elapsed >= 10.0)
+                        bool normalSelectedIdle = isSelected && !visibleStepLimit &&
+                                                  w.Complete && !w.IsGenerating && w.Cards.Count == 0;
+                        if (elapsed >= 10.0 && !normalSelectedIdle)
                         {
                             _lastRunDuration[scope] = new RunDurationRecord { Duration = elapsed, EndedAt = now };
                         }
@@ -1606,6 +1673,7 @@ namespace GeminiApprove
         {
             CardView cv = w.Cards.FirstOrDefault(c => c.Approval == approval);
             if (cv == null) return false;
+            _pausedWithCard.Add(approval.Card.Scope);
             _pressPlan = new PressPlan
             {
                 Approval = approval,
