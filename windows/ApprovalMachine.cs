@@ -64,6 +64,13 @@ namespace GeminiApprove
         public int ContinueAdaptiveMinSamples = 5;
         public int ContinueAdaptiveWindow = 20;
         public string ContinueMessage = "继续";
+        public List<string> ContinueMcpHandles = new List<string>
+        {
+            "Orbis MCC",
+            "Orbis WIN 9RVK58I9KJU",
+            "Orbis Workstation"
+        };
+        public bool ContinueAutoDiscoverMcps = true;
         public double ContinueCooldown = 20.0;
         public int ContinueMaxConsecutive = 10;
     }
@@ -492,7 +499,7 @@ namespace GeminiApprove
                             if (_options.Once) _state = StateKind.Finished;
                             return new Step
                             {
-                                Message = "dry-run：发现步数上限提示，将自动发送「" + intent.Message + "」",
+                                Message = "dry-run：发现步数上限提示，将自动发送「" + intent.DisplayText + "」",
                                 Done = _options.Once
                             };
                         }
@@ -695,7 +702,7 @@ namespace GeminiApprove
                                 }
 
                                 Step step = Resume(plan.Trip, now, true,
-                                    "已自动发送「" + plan.Intent.Message + "」（连续第 " + nextCount + " 次）");
+                                    "已自动发送「" + plan.Intent.DisplayText + "」（连续第 " + nextCount + " 次）");
                                 step.RecordedContinueRun = recorded;
                                 return step;
                             }
@@ -1239,7 +1246,50 @@ namespace GeminiApprove
                 if (sup.UntilGone || now < sup.RetryAt) return null;
             }
 
-            return new ContinueIntent(prompt, _options.ContinueMessage);
+            List<string> resolvedMcps = ResolveContinueMcpHandles(w);
+            if (resolvedMcps.Count == 0 && prompt.Body != null && prompt.Body.Count > 0 &&
+                !AutoContinuePolicy.HasPlainContinuationCue(prompt.Body))
+            {
+                return null;
+            }
+
+            return new ContinueIntent(prompt, _options.ContinueMessage, resolvedMcps);
+        }
+
+        private List<string> ResolveContinueMcpHandles(WindowView w)
+        {
+            var merged = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (_options.ContinueMcpHandles != null)
+            {
+                for (int i = 0; i < _options.ContinueMcpHandles.Count; i++)
+                {
+                    string clean = AutoContinuePolicy.CleanMcpHandle(_options.ContinueMcpHandles[i]);
+                    string key = AutoContinuePolicy.NormalizeMcpKey(clean);
+                    if (!string.IsNullOrEmpty(clean) && !string.IsNullOrEmpty(key) &&
+                        !AutoContinuePolicy.IsBuiltinNonMcpMention(clean) && seen.Add(key))
+                    {
+                        merged.Add(clean);
+                    }
+                }
+            }
+
+            if (_options.ContinueAutoDiscoverMcps && w != null && w.ActiveMcpHandles != null)
+            {
+                for (int i = 0; i < w.ActiveMcpHandles.Count; i++)
+                {
+                    string clean = AutoContinuePolicy.CleanMcpHandle(w.ActiveMcpHandles[i]);
+                    string key = AutoContinuePolicy.NormalizeMcpKey(clean);
+                    if (!string.IsNullOrEmpty(clean) && !string.IsNullOrEmpty(key) &&
+                        !AutoContinuePolicy.IsBuiltinNonMcpMention(clean) && seen.Add(key))
+                    {
+                        merged.Add(clean);
+                    }
+                }
+            }
+
+            return merged;
         }
 
         private bool IsWindowRetained(int windowId, HashSet<int> currentlyPresent, double now)

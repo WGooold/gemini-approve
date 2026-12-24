@@ -63,6 +63,7 @@ namespace GeminiApprove
                 Tuple.Create<string, Action>("ask_question mutes while blue-dot persists & unmutes on fast <2.75s replies without deadlock", HumanQuestionMuteAndFastReplyUnmute),
                 Tuple.Create<string, Action>("active trips & verifications survive missing-hwnd and unobserved-window UIA blips", ActiveStateWindowGraceAndUnobservedSurvival),
                 Tuple.Create<string, Action>("auto-continue enforces 30-min (1800s) run floor & rejects human-prerequisite prompts", AutoContinueEnforces30MinFloorAndRejectsHumanPrerequisites),
+                Tuple.Create<string, Action>("auto-continue attaches connected @MCP capsules (Orbis MCC / WIN / Workstation) & merges live chat chips", AutoContinueAttachesConnectedMcpHandles),
                 Tuple.Create<string, Action>("spinner pixel tracker resists 45ms bursts, selection bg tint shifts, and unbounded hover", SpinnerPixelTrackerSimulation),
                 Tuple.Create<string, Action>("adaptive minRunSeconds uses bounded sliding-window median", AdaptiveMinRunThreshold)
             };
@@ -668,6 +669,146 @@ namespace GeminiApprove
             m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt2)), 7103.0, d);
             Check(m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: fgPrompt2)), 7104.0, d).Action == null,
                 "short subsequent turn clears prior turn's 30-min duration record");
+        }
+
+        private static void AutoContinueAttachesConnectedMcpHandles()
+        {
+            // 1. Default MachineOptions carries all 3 connected Orbis MCPs + merges newly discovered <user-query> MCP chips without duplicates
+            var d = new Delay { Press = 0.4, Navigation = 0.4, SendContinue = 0.5 };
+            var m = new ApprovalMachine(new MachineOptions
+            {
+                AutoContinue = true,
+                ContinueMinRunSeconds = 1800.0,
+                ContinueMaxMinRunSeconds = 3600.0
+            });
+
+            var scope = new Scope(1, SourceConv);
+            var prompt = new ContinuePrompt(scope, new List<string>
+            {
+                "本轮工具调用已达步数上限，请直接回复 @Orbis MCC 继续，我将完成剩余收尾。"
+            });
+
+            var policy = new LabelPolicy();
+            policy.AutoContinue.Enabled = true;
+            Check(policy.AutoContinue.MatchesContinuePrompt(prompt.Body),
+                "genuine step-limit prompt mentioning @Orbis MCC 继续 matches when MCP capsule mounting is enabled");
+
+            // Non-step-limit prompt mentioning @Orbis MCC 继续 MUST STILL be rejected!
+            Check(!policy.AutoContinue.MatchesContinuePrompt(new List<string>
+            {
+                "1. 让我继续自动跑完测试、热更新与 Git 提交：直接回复 @Orbis MCC 继续（输入 @ 点选弹出菜单里的 Orbis MCC 胶囊即可）。"
+            }), "non-step-limit @Orbis MCC 继续 prompt remains rejected");
+
+            // Step-limit prompt combined with a human prerequisite + @Orbis MCC 继续 MUST STILL be rejected!
+            Check(!policy.AutoContinue.MatchesContinuePrompt(new List<string>
+            {
+                "本轮步数已达上限，但请先在系统设置里打开完全磁盘访问权限，打开后直接回复 @Orbis·MCC 继续。"
+            }), "human-prerequisite + @Orbis·MCC 继续 prompt remains rejected");
+
+            // B1 regression: When mcpHandles=[] and autoDiscoverMcps=true, if the chat used NO MCPs (resolvedMcps=[]),
+            // a prompt explicitly asking for "@Orbis MCC 继续" MUST NOT match or send naked plain-text "继续"!
+            var discoverOnlyPolicy = new LabelPolicy();
+            discoverOnlyPolicy.AutoContinue.Enabled = true;
+            discoverOnlyPolicy.AutoContinue.McpHandles.Clear();
+            discoverOnlyPolicy.AutoContinue.AutoDiscoverMcps = true;
+            Check(!discoverOnlyPolicy.AutoContinue.MatchesContinuePrompt(prompt.Body),
+                "empty configured McpHandles without discovered chat MCPs rejects @Orbis MCC 继续");
+            var discoverOnlyMachine = new ApprovalMachine(new MachineOptions
+            {
+                AutoContinue = true,
+                ContinueMinRunSeconds = 1800.0,
+                ContinueMaxMinRunSeconds = 3600.0,
+                ContinueMcpHandles = new List<string>(),
+                ContinueAutoDiscoverMcps = true
+            });
+            discoverOnlyMachine.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 0.0, d);
+            discoverOnlyMachine.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: prompt)), 2000.0, d);
+            Check(discoverOnlyMachine.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: prompt)), 2001.0, d).Action == null,
+                "NextContinue blocks naked plain-text continue when prompt requires @MCP and resolvedMcps is empty");
+
+            // When MCP support is explicitly disabled (--no-continue-mcp), prompts requiring @MCP are rejected
+            var noMcpPolicy = new LabelPolicy();
+            noMcpPolicy.AutoContinue.Enabled = true;
+            noMcpPolicy.AutoContinue.McpHandles.Clear();
+            noMcpPolicy.AutoContinue.AutoDiscoverMcps = false;
+            Check(!noMcpPolicy.AutoContinue.MatchesContinuePrompt(prompt.Body),
+                "step-limit prompt explicitly requiring @MCP is rejected when MCP mounting is disabled");
+
+            // Run >= 1800s (2000s) and verify emitted ContinueIntent carries all 3 connected MCPs + extra chat MCP chip
+            m.Tick(Snap(MakeWindow(selected: SourceConv, isGenerating: true)), 0.0, d);
+            WindowView readyWin = MakeWindow(selected: SourceConv, isGenerating: false, continuePrompt: prompt);
+            readyWin.ActiveMcpHandles = new List<string> { "Orbis MCC", "Custom Dev MCP", "Gmail" };
+            m.Tick(Snap(readyWin), 2000.0, d);
+            Step sendStep = m.Tick(Snap(readyWin), 2000.7, d);
+            Check(sendStep.Action != null && sendStep.Action.Kind == ActionKind.SendContinue,
+                "dispatches SendContinue after >= 30min run");
+            ContinueIntent intent = sendStep.Action.Continue;
+            Check(intent.McpHandles.Count == 4 &&
+                  intent.McpHandles[0] == "Orbis MCC" &&
+                  intent.McpHandles[1] == "Orbis WIN 9RVK58I9KJU" &&
+                  intent.McpHandles[2] == "Orbis Workstation" &&
+                  intent.McpHandles[3] == "Custom Dev MCP",
+                "attaches all 3 configured Orbis MCPs + deduplicated live chat MCP while filtering built-in Gmail");
+            Check(intent.DisplayText == "@Orbis MCC @Orbis WIN 9RVK58I9KJU @Orbis Workstation @Custom Dev MCP 继续",
+                "formats DisplayText with all @MCP handles followed by 继续");
+
+            // 2. Verify at-mentions-v2-panel MenuItem option matching accuracy
+            var menuOptions = new List<string>
+            {
+                "deep-chain-bug-review, 深度全链路代码审查",
+                "Google Keep, Create and edit notes",
+                "Gmail, Interact with Gmail",
+                "Orbis MCC",
+                "Orbis WIN 9RVK58I9KJU, Local Windows workstation",
+                "Orbis Workstation",
+                "monochrome"
+            };
+            Check(AutoContinuePolicy.FindMatchingMcpOptionIndex(menuOptions, "Orbis MCC") == 3, "exact match Orbis MCC");
+            Check(AutoContinuePolicy.FindMatchingMcpOptionIndex(menuOptions, "@Orbis WIN 9RVK58I9KJU") == 4, "exact match Orbis WIN with description");
+            Check(AutoContinuePolicy.FindMatchingMcpOptionIndex(menuOptions, "Orbis Workstation") == 5, "exact match Orbis Workstation");
+            Check(AutoContinuePolicy.FindMatchingMcpOptionIndex(menuOptions, "Orbis") == -1, "refuses ambiguous 'Orbis' prefix across 3 Orbis MCPs");
+            Check(AutoContinuePolicy.FindMatchingMcpOptionIndex(new List<string> { "Orbis" }, "Orbis Laptop") == -1,
+                "refuses reverse partial prefix match against shorter option");
+            Check(AutoContinuePolicy.FindMatchingMcpOptionIndex(menuOptions, "Gmail") == -1, "refuses built-in Gmail");
+
+            // 3. Verify <user-query> DOM extraction distinguishes real @MCP capsules from @MainActor / bold **Orbis** prose
+            string chatUrl = InterfaceModel.ConversationUrlPrefix + "c_mcp_chat";
+            InterfaceNode docTree = Node(1, "Document", "", "Gemini", chatUrl, "", true, false,
+                Node(2, "Navigation", "bard-sidenav", "", null, "", true, false,
+                    Node(3, "Hyperlink", "is-active", "MCP Chat", chatUrl, "", true, true)
+                ),
+                Node(10, "Group", "chat-history", "", null, "", true, false,
+                    Node(11, "Group", "conversation-container", "", null, "", true, false,
+                        Node(12, "Group", "query-content", "", null, "user-query-content-1", true, false,
+                            Node(13, "Text", "cdk-visually-hidden screen-reader-user-query-label",
+                                "你说 @Orbis MCC 帮我排查 Orbis 中 @MainActor 并发问题并同步到 @Orbis Extra MCP"),
+                            Node(14, "Group", "query-text-line", "", null, "", true, false,
+                                Node(15, "Text", "", "Orbis MCC"),
+                                Node(16, "Text", "", " 帮我排查 "),
+                                Node(17, "Text", "", "Orbis"),
+                                Node(18, "Text", "", " 中 @MainActor 并发问题并同步到 "),
+                                Node(19, "Text", "", "Orbis Extra MCP")
+                            )
+                        ),
+                        Node(20, "Group", "response-container", "", null, "", true, false,
+                            Node(21, "Group", "markdown-main-panel", "", null, "model-response-message-content-1", true, false,
+                                Node(22, "Text", "", "本轮工具调用步数已达上限，请直接回复「继续」。")
+                            )
+                        )
+                    )
+                ),
+                Node(30, "Group", "input-area text-input-field", "", null, "", true, false,
+                    Node(31, "Edit", "ql-editor ql-blank", "", "", "", true, false),
+                    Node(32, "Button", "", "发送", null, "send_button", true, false)
+                )
+            );
+            InterpretedWindow iw = InterfaceModel.Interpret(docTree, 100, true, policy);
+            Check(iw.View.ContinuePrompt != null &&
+                  iw.View.ActiveMcpHandles != null &&
+                  iw.View.ActiveMcpHandles.Count == 2 &&
+                  iw.View.ActiveMcpHandles[0] == "Orbis MCC" &&
+                  iw.View.ActiveMcpHandles[1] == "Orbis Extra MCP",
+                "extracts real mounted @MCP chips while ignoring bold 'Orbis' prefix and @MainActor in prose");
         }
 
         private static void AdaptiveMinRunThreshold()

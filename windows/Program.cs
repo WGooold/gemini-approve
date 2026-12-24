@@ -26,6 +26,8 @@ namespace GeminiApprove
         public int? adaptiveMinSamples { get; set; }
         public int? adaptiveWindow { get; set; }
         public string message { get; set; }
+        public List<string> mcpHandles { get; set; }
+        public bool? autoDiscoverMcps { get; set; }
         public List<string> matchPhrases { get; set; }
         public List<string> sendButtonLabels { get; set; }
         public List<string> stopButtonLabels { get; set; }
@@ -117,6 +119,17 @@ namespace GeminiApprove
                     Policy.AutoContinue.Message = ac.message;
                     Machine.ContinueMessage = ac.message;
                 }
+                if (ac.mcpHandles != null)
+                {
+                    List<string> cleanedMcps = CleanMcpHandles(ac.mcpHandles);
+                    Policy.AutoContinue.McpHandles = new List<string>(cleanedMcps);
+                    Machine.ContinueMcpHandles = new List<string>(cleanedMcps);
+                }
+                if (ac.autoDiscoverMcps.HasValue)
+                {
+                    Policy.AutoContinue.AutoDiscoverMcps = ac.autoDiscoverMcps.Value;
+                    Machine.ContinueAutoDiscoverMcps = ac.autoDiscoverMcps.Value;
+                }
                 if (ac.matchPhrases != null) Policy.AutoContinue.MatchPhrases = new List<string>(ac.matchPhrases);
                 if (ac.sendButtonLabels != null) Policy.AutoContinue.SendButtonLabels = new List<string>(ac.sendButtonLabels);
                 if (ac.stopButtonLabels != null) Policy.AutoContinue.StopButtonLabels = new List<string>(ac.stopButtonLabels);
@@ -153,6 +166,17 @@ namespace GeminiApprove
                         string cmsg = NextValue(args, ref i, arg);
                         Machine.ContinueMessage = cmsg;
                         Policy.AutoContinue.Message = cmsg;
+                        break;
+                    case "--continue-mcp":
+                        List<string> cliMcps = CleanMcpHandles(NextValue(args, ref i, arg).Split(','));
+                        Machine.ContinueMcpHandles = new List<string>(cliMcps);
+                        Policy.AutoContinue.McpHandles = new List<string>(cliMcps);
+                        break;
+                    case "--no-continue-mcp":
+                        Machine.ContinueMcpHandles = new List<string>();
+                        Policy.AutoContinue.McpHandles = new List<string>();
+                        Machine.ContinueAutoDiscoverMcps = false;
+                        Policy.AutoContinue.AutoDiscoverMcps = false;
                         break;
                     case "--all": All = true; break;
                     case "--verbose": Verbose = true; break;
@@ -229,6 +253,10 @@ namespace GeminiApprove
             if (Machine.AutoContinue && string.IsNullOrEmpty(Machine.ContinueMessage))
                 throw new ArgumentException("autoContinue.message 不能为空");
 
+            Machine.ContinueMcpHandles = CleanMcpHandles(Machine.ContinueMcpHandles);
+            Policy.AutoContinue.McpHandles = new List<string>(Machine.ContinueMcpHandles);
+            Policy.AutoContinue.AutoDiscoverMcps = Machine.ContinueAutoDiscoverMcps;
+
             Policy.Allow = CleanLabels(Policy.Allow);
             Policy.Prefer = CleanLabels(Policy.Prefer);
             Policy.Deny = CleanLabels(Policy.Deny);
@@ -261,6 +289,24 @@ namespace GeminiApprove
         private static List<string> CleanLabels(IEnumerable<string> values)
         {
             return values.Select(LabelPolicy.NormalizeLabel).Where(s => !string.IsNullOrEmpty(s)).Distinct(StringComparer.Ordinal).ToList();
+        }
+
+        private static List<string> CleanMcpHandles(IEnumerable<string> values)
+        {
+            var result = new List<string>();
+            if (values == null) return result;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string raw in values)
+            {
+                string clean = AutoContinuePolicy.CleanMcpHandle(raw);
+                string key = AutoContinuePolicy.NormalizeMcpKey(clean);
+                if (!string.IsNullOrEmpty(clean) && !string.IsNullOrEmpty(key) &&
+                    !AutoContinuePolicy.IsBuiltinNonMcpMention(clean) && seen.Add(key))
+                {
+                    result.Add(clean);
+                }
+            }
+            return result;
         }
 
         private static string NextValue(string[] args, ref int i, string flag)
@@ -674,6 +720,9 @@ namespace GeminiApprove
                     }
                     int sampleCount = machine.ContinueTimingSamples.Count;
                     string sampleInfo = sampleCount > 0 ? "(" + sampleCount + "样本)" : "";
+                    string mcpInfo = options.Machine.ContinueMcpHandles != null && options.Machine.ContinueMcpHandles.Count > 0
+                        ? string.Join(",", options.Machine.ContinueMcpHandles.Select(h => "@" + h))
+                        : (options.Machine.ContinueAutoDiscoverMcps ? "auto" : "off");
                     status(options.Mode.ToString().ToLowerInvariant() + " 启动 windows=" + windows.Count +
                            " UIAObserver=" + session.Observing +
                            " dry-run=" + options.Machine.DryRun +
@@ -681,6 +730,7 @@ namespace GeminiApprove
                            " switch-back=" + options.Machine.SwitchBack +
                            " auto-continue=" + options.Machine.AutoContinue +
                            " min-run=" + (int)machine.EffectiveMinRunSeconds + "s" + sampleInfo +
+                           " mcp=[" + mcpInfo + "]" +
                            (string.IsNullOrEmpty(options.ConfigPath) ? "" : " config=" + options.ConfigPath));
                 }
 
@@ -791,6 +841,8 @@ namespace GeminiApprove
             Console.WriteLine("  --auto-continue      启用步数上限自动发送「继续」");
             Console.WriteLine("  --no-auto-continue   禁用步数上限自动发送「继续」");
             Console.WriteLine("  --continue-message <词>  自定义自动继续发送文本（默认：继续）");
+            Console.WriteLine("  --continue-mcp <列表>    自动继续时挂载的 @MCP 名称列表（逗号分隔）");
+            Console.WriteLine("  --no-continue-mcp        自动继续时不挂载 @MCP");
             Console.WriteLine("  --interval-ms <ms>   空闲轮询间隔（100..60000）");
             Console.WriteLine("  --depth <n>          UIA 树最大深度（1..80）");
             Console.WriteLine("  --config <path>      指定 config.json 路径");

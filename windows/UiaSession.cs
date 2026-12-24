@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Automation;
 
@@ -13,6 +14,12 @@ namespace GeminiApprove
     public sealed class UiaSession : IDisposable
     {
         private const uint PW_RENDERFULLCONTENT = 0x00000002;
+        private const uint WM_SETFOCUS = 0x0007;
+        private const uint WM_KEYDOWN = 0x0100;
+        private const uint WM_KEYUP = 0x0101;
+        private const uint WM_CHAR = 0x0102;
+        private const int VK_BACK = 0x08;
+        private const int VK_ESCAPE = 0x1B;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct WinRect
@@ -69,6 +76,9 @@ namespace GeminiApprove
 
         [DllImport("user32.dll")]
         private static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
         private static readonly Stopwatch SpinnerClock = Stopwatch.StartNew();
 
@@ -890,6 +900,7 @@ namespace GeminiApprove
             // 4. Newest assistant turn check: latest-turn-scoped ask_question controls + step-limit auto-continue
             ContinuePrompt continuePrompt = null;
             int? continueAnchorKey = null;
+            List<string> activeMcpHandles = new List<string>();
 
             if (ApprovalMachine.IsRealConversationId(currentSelection) &&
                 !isGenerating &&
@@ -908,14 +919,25 @@ namespace GeminiApprove
                         {
                             AutomationElement anchorEl;
                             List<string> latestLines = ExtractLatestAssistantMarkdownLines(walker, chatHistory, out anchorEl);
-                            if (latestLines != null && latestLines.Count > 0 && anchorEl != null &&
-                                _policy.AutoContinue.MatchesContinuePrompt(latestLines))
+                            if (latestLines != null && latestLines.Count > 0 && anchorEl != null)
                             {
-                                var scope = new Scope(hwnd, currentSelection);
-                                continuePrompt = new ContinuePrompt(scope, latestLines);
-                                int aKey = _nextKey++;
-                                _elements[aKey] = anchorEl;
-                                continueAnchorKey = aKey;
+                                // Quick check with canAttachMcp=true before optionally scanning <user-query> MCP chips
+                                if (_policy.AutoContinue.MatchesContinuePrompt(latestLines, _policy.AutoContinue.HasConfiguredMcpHandles || _policy.AutoContinue.AutoDiscoverMcps))
+                                {
+                                    List<string> discoveredMcps = _policy.AutoContinue.AutoDiscoverMcps
+                                        ? ExtractConversationMcpHandles(walker, chatHistory)
+                                        : new List<string>();
+                                    bool canAttachMcp = _policy.AutoContinue.HasConfiguredMcpHandles || discoveredMcps.Count > 0;
+                                    if (_policy.AutoContinue.MatchesContinuePrompt(latestLines, canAttachMcp))
+                                    {
+                                        var scope = new Scope(hwnd, currentSelection);
+                                        continuePrompt = new ContinuePrompt(scope, latestLines);
+                                        int aKey = _nextKey++;
+                                        _elements[aKey] = anchorEl;
+                                        continueAnchorKey = aKey;
+                                        activeMcpHandles = discoveredMcps;
+                                    }
+                                }
                             }
                         }
                     }
@@ -942,7 +964,8 @@ namespace GeminiApprove
                     Cards = cards,
                     IsGenerating = isGenerating,
                     HasHumanPrompt = hasHumanPrompt,
-                    ContinuePrompt = continuePrompt
+                    ContinuePrompt = continuePrompt,
+                    ActiveMcpHandles = activeMcpHandles
                 },
                 ComposerKey = composerKey,
                 SendButtonKey = sendButtonKey,
@@ -1880,12 +1903,453 @@ namespace GeminiApprove
             }
         }
 
+        private static List<string> ExtractConversationMcpHandles(TreeWalker walker, AutomationElement chatHistory)
+        {
+            var found = new List<string>();
+            if (chatHistory == null) return found;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            TreeWalker rawWalker = TreeWalker.RawViewWalker;
+
+            Action<AutomationElement> collectFromQuery = uq =>
+            {
+                var srLabels = new List<string>();
+                var chipCandidates = new List<string>();
+                int visited = 0;
+
+                Action<AutomationElement, int, bool> walkUq = null;
+                walkUq = (el, depth, parentHidden) =>
+                {
+                    if (el == null || depth > 10 || visited > 120) return;
+                    visited++;
+                    bool selfHidden = parentHidden;
+                    try
+                    {
+                        var cur = el.Current;
+                        string cls = cur.ClassName ?? "";
+                        if (InterfaceModel.IsVisuallyHiddenClassName(cls) ||
+                            cls.IndexOf("screen-reader-user-query-label", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            selfHidden = true;
+                        }
+                        if (cur.ControlType == ControlType.Text)
+                        {
+                            string nm = cur.Name ?? "";
+                            if (nm.Length > 0)
+                            {
+                                if (selfHidden) srLabels.Add(nm);
+                                else chipCandidates.Add(nm);
+                            }
+                        }
+                    }
+                    catch { return; }
+
+                    AutomationElement ch = null;
+                    try { ch = rawWalker.GetFirstChild(el); }
+                    catch { return; }
+                    int guard = 0;
+                    while (ch != null && guard < 40)
+                    {
+                        guard++;
+                        walkUq(ch, depth + 1, selfHidden);
+                        try { ch = rawWalker.GetNextSibling(ch); }
+                        catch { break; }
+                    }
+                };
+
+                walkUq(uq, 0, false);
+
+                List<string> verifiedQueryChips = AutoContinuePolicy.FilterVerifiedUserQueryMcpChips(chipCandidates, srLabels);
+                for (int i = 0; i < verifiedQueryChips.Count; i++)
+                {
+                    string clean = verifiedQueryChips[i];
+                    string key = AutoContinuePolicy.NormalizeMcpKey(clean);
+                    if (!string.IsNullOrEmpty(clean) && !string.IsNullOrEmpty(key) && seen.Add(key))
+                    {
+                        found.Add(clean);
+                    }
+                }
+            };
+
+            int scanned = 0;
+            Action<AutomationElement, int> scan = null;
+            scan = (el, depth) =>
+            {
+                if (el == null || depth > 7 || scanned > 400) return;
+                scanned++;
+                try
+                {
+                    var cur = el.Current;
+                    string cls = cur.ClassName ?? "";
+                    string aid = cur.AutomationId ?? "";
+                    if (InterfaceModel.IsResponseContainerNode(cls) ||
+                        InterfaceModel.IsAssistantMarkdownNode(aid, cls) ||
+                        InterfaceModel.IsThinkingClassName(cls) ||
+                        InterfaceModel.IsVisuallyHiddenClassName(cls))
+                    {
+                        return;
+                    }
+                    if (InterfaceModel.IsUserQueryNode(aid, cls))
+                    {
+                        collectFromQuery(el);
+                        return;
+                    }
+                    ControlType ct = cur.ControlType;
+                    if (ct == ControlType.Button || ct == ControlType.Text || ct == ControlType.Hyperlink ||
+                        ct == ControlType.Image || ct == ControlType.ListItem)
+                    {
+                        return;
+                    }
+                }
+                catch { return; }
+
+                AutomationElement ch = null;
+                try { ch = walker.GetLastChild(el); }
+                catch { return; }
+                int guard = 0;
+                while (ch != null && guard < 120)
+                {
+                    guard++;
+                    scan(ch, depth + 1);
+                    try { ch = walker.GetPreviousSibling(ch); }
+                    catch { break; }
+                }
+            };
+
+            scan(chatHistory, 0);
+            return found;
+        }
+
+        private static AutomationElement FindAncestorDocument(TreeWalker walker, AutomationElement startEl)
+        {
+            AutomationElement cur = startEl;
+            for (int i = 0; i < 16 && cur != null; i++)
+            {
+                try
+                {
+                    if (cur.Current.ControlType == ControlType.Document) return cur;
+                    cur = walker.GetParent(cur);
+                }
+                catch { return null; }
+            }
+            return null;
+        }
+
+        private static int CountChar(string s, char target)
+        {
+            if (string.IsNullOrEmpty(s)) return 0;
+            int count = 0;
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (s[i] == target) count++;
+            }
+            return count;
+        }
+
+        private static bool IsComposerBlankFast(AutomationElement composer)
+        {
+            try
+            {
+                string cls = composer.Current.ClassName ?? "";
+                return cls.IndexOf("ql-blank", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch { return false; }
+        }
+
+        private static void PostChar(IntPtr hwnd, char ch)
+        {
+            PostMessageW(hwnd, WM_CHAR, new IntPtr((int)ch), new IntPtr(1));
+        }
+
+        private static void PostString(IntPtr hwnd, string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            for (int i = 0; i < text.Length; i++)
+            {
+                PostChar(hwnd, text[i]);
+                if (text.Length > 1) Thread.Sleep(2);
+            }
+        }
+
+        private static void PostVirtualKey(IntPtr hwnd, int vk)
+        {
+            PostMessageW(hwnd, WM_KEYDOWN, new IntPtr(vk), new IntPtr(1));
+            PostMessageW(hwnd, WM_KEYUP, new IntPtr(vk), new IntPtr(unchecked((int)0xC0000001)));
+        }
+
+        private static void PostBackspaces(IntPtr hwnd, int count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                PostVirtualKey(hwnd, VK_BACK);
+                if (count > 4 && (i & 3) == 3) Thread.Sleep(2);
+            }
+        }
+
+        private static bool NormalizeBootstrapAtInComposer(
+            IntPtr hwndPtr,
+            AutomationElement composer,
+            ValuePattern vp)
+        {
+            if (vp == null) return false;
+            string val = (GetValue(composer) ?? "").Trim('\r', '\n');
+            if (string.Equals(val, "@", StringComparison.Ordinal)) return true;
+
+            // If a delayed WM_CHAR from an earlier focus tier produced "@@", reset cleanly to "" then a single "@"
+            try { vp.SetValue(""); }
+            catch { return false; }
+
+            bool cleared = false;
+            for (int cPoll = 0; cPoll < 5; cPoll++)
+            {
+                Thread.Sleep(25);
+                string emptyCheck = (GetValue(composer) ?? "").Trim('\r', '\n');
+                if (emptyCheck.Length == 0 || IsComposerBlankFast(composer))
+                {
+                    cleared = true;
+                    break;
+                }
+            }
+            if (!cleared) return false;
+
+            PostChar(hwndPtr, '@');
+            for (int poll = 0; poll < 6; poll++)
+            {
+                Thread.Sleep(35);
+                string check = (GetValue(composer) ?? "").Trim('\r', '\n');
+                if (string.Equals(check, "@", StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
+        private static bool EnsureComposerCharChannel(
+            IntPtr hwndPtr,
+            AutomationElement composer,
+            ValuePattern vp)
+        {
+            // Tier 0: Pure background ValuePattern("") + PostMessageW(WM_CHAR '@') without focus steal
+            vp.SetValue("");
+            Thread.Sleep(35);
+            PostChar(hwndPtr, '@');
+            for (int poll = 0; poll < 6; poll++)
+            {
+                Thread.Sleep(35);
+                string v = GetValue(composer) ?? "";
+                if (!IsComposerBlankFast(composer) || v.IndexOf('@') >= 0)
+                    return NormalizeBootstrapAtInComposer(hwndPtr, composer, vp);
+            }
+
+            // Tier 1: Background WM_SETFOCUS nudge on Chrome_WidgetWin_1 + ValuePattern("") + '@'
+            PostMessageW(hwndPtr, WM_SETFOCUS, IntPtr.Zero, IntPtr.Zero);
+            Thread.Sleep(30);
+            vp.SetValue("");
+            Thread.Sleep(35);
+            PostChar(hwndPtr, '@');
+            for (int poll = 0; poll < 6; poll++)
+            {
+                Thread.Sleep(35);
+                string v = GetValue(composer) ?? "";
+                if (!IsComposerBlankFast(composer) || v.IndexOf('@') >= 0)
+                    return NormalizeBootstrapAtInComposer(hwndPtr, composer, vp);
+            }
+
+            // Tier 2: Explicit UIA composer.SetFocus() fallback when Chromium blurred IME in background
+            try { composer.SetFocus(); } catch { }
+            Thread.Sleep(45);
+            vp.SetValue("");
+            Thread.Sleep(35);
+            PostChar(hwndPtr, '@');
+            for (int poll = 0; poll < 6; poll++)
+            {
+                Thread.Sleep(35);
+                string v = GetValue(composer) ?? "";
+                if (!IsComposerBlankFast(composer) || v.IndexOf('@') >= 0)
+                    return NormalizeBootstrapAtInComposer(hwndPtr, composer, vp);
+            }
+
+            return false;
+        }
+
+        private static bool EraseTrailingUnmountedMention(
+            IntPtr hwndPtr,
+            AutomationElement composer,
+            int beforeFeff,
+            int fallbackMaxChars)
+        {
+            // Progress-verified capsule-safe erasure: waits for UIA Value change after each backspace step
+            // so delayed IPC never double-queues backspaces across a previously mounted '\uFEFF' capsule.
+            int maxSteps = Math.Max(6, fallbackMaxChars + 6);
+            for (int step = 0; step < maxSteps; step++)
+            {
+                string curVal = (GetValue(composer) ?? "").TrimEnd('\r', '\n');
+                int curFeff = CountChar(curVal, '\uFEFF');
+                if (curFeff > beforeFeff)
+                {
+                    return true; // Delayed InvokePattern just completed mounting the capsule!
+                }
+                if (curFeff < beforeFeff)
+                {
+                    return false; // Stop-loss guard: never backspace further if capsule count ever dropped
+                }
+
+                int lastFeff = curVal.LastIndexOf('\uFEFF');
+                string tail = lastFeff >= 0 ? curVal.Substring(lastFeff + 1) : curVal;
+                if (lastFeff >= 0 && tail.StartsWith(" ", StringComparison.Ordinal))
+                {
+                    tail = tail.Substring(1); // Preserve the single trailing space after the last capsule
+                }
+
+                if (tail.Length == 0)
+                {
+                    return false;
+                }
+
+                int burst = tail.Length > 2 ? Math.Min(tail.Length - 1, 3) : 1;
+                PostBackspaces(hwndPtr, burst);
+
+                bool changed = false;
+                for (int w = 0; w < 5; w++)
+                {
+                    Thread.Sleep(25);
+                    string nextVal = (GetValue(composer) ?? "").TrimEnd('\r', '\n');
+                    if (!string.Equals(nextVal, curVal, StringComparison.Ordinal))
+                    {
+                        changed = true;
+                        break;
+                    }
+                }
+                if (!changed)
+                {
+                    return CountChar(GetValue(composer) ?? "", '\uFEFF') > beforeFeff;
+                }
+            }
+            return CountChar(GetValue(composer) ?? "", '\uFEFF') > beforeFeff;
+        }
+
+        private static AutomationElement FindMatchingMentionMenuItem(
+            AutomationElement doc,
+            string targetHandle,
+            out string matchedTitle,
+            out bool sawAnyMentionOption)
+        {
+            matchedTitle = "";
+            sawAnyMentionOption = false;
+            if (doc == null) return null;
+
+            ControlType[] candidateTypes = new[] { ControlType.MenuItem, ControlType.ListItem };
+            for (int t = 0; t < candidateTypes.Length; t++)
+            {
+                AutomationElementCollection items = null;
+                try
+                {
+                    items = doc.FindAll(TreeScope.Descendants,
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, candidateTypes[t]));
+                }
+                catch { items = null; }
+                if (items == null || items.Count == 0) continue;
+
+                var elements = new List<AutomationElement>();
+                var names = new List<string>();
+
+                for (int i = 0; i < items.Count; i++)
+                {
+                    try
+                    {
+                        AutomationElement item = items[i];
+                        var cur = item.Current;
+                        if (!cur.IsEnabled) continue;
+                        string cls = cur.ClassName ?? "";
+                        bool isMentionClass =
+                            cls.IndexOf("at-mentions", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            cls.IndexOf("mat-mdc-option", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            cls.IndexOf("mention", StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (!isMentionClass) continue;
+
+                        string nm = cur.Name ?? "";
+                        if (string.IsNullOrEmpty(nm)) continue;
+                        sawAnyMentionOption = true;
+                        elements.Add(item);
+                        names.Add(nm);
+                    }
+                    catch { }
+                }
+
+                if (names.Count > 0)
+                {
+                    int idx = AutoContinuePolicy.FindMatchingMcpOptionIndex(names, targetHandle);
+                    if (idx >= 0 && idx < elements.Count)
+                    {
+                        matchedTitle = AutoContinuePolicy.ExtractMentionOptionTitle(names[idx]);
+                        return elements[idx];
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static bool HasOpenMentionMenu(AutomationElement doc)
+        {
+            if (doc == null) return false;
+            try
+            {
+                AutomationElementCollection menus = doc.FindAll(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Menu));
+                for (int i = 0; i < menus.Count; i++)
+                {
+                    try
+                    {
+                        var cur = menus[i].Current;
+                        string cls = cur.ClassName ?? "";
+                        if (!cur.IsOffscreen && cls.IndexOf("at-mentions", StringComparison.OrdinalIgnoreCase) >= 0)
+                            return true;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static void RollbackComposer(IntPtr hwndPtr, AutomationElement doc, AutomationElement composer, ValuePattern vp)
+        {
+            try
+            {
+                if (HasOpenMentionMenu(doc))
+                {
+                    PostVirtualKey(hwndPtr, VK_ESCAPE);
+                    Thread.Sleep(35);
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (vp != null) vp.SetValue("");
+            }
+            catch { }
+            Thread.Sleep(60);
+
+            if (!IsComposerBlankFast(composer))
+            {
+                PostVirtualKey(hwndPtr, VK_ESCAPE);
+                Thread.Sleep(25);
+                PostBackspaces(hwndPtr, 48);
+                Thread.Sleep(60);
+                try
+                {
+                    if (vp != null) vp.SetValue("");
+                }
+                catch { }
+            }
+        }
+
         public DispatchFailure? SendContinue(ContinueIntent intent)
         {
             if (intent == null || intent.Prompt == null || intent.Prompt.Scope == null)
                 return DispatchFailure.Stale;
 
             int hwnd = intent.Prompt.Scope.Window;
+            string expectedConv = intent.Prompt.Scope.Conversation;
             InterpretedWindow iw;
             if (!_lastWindows.TryGetValue(hwnd, out iw))
                 return DispatchFailure.Stale;
@@ -1910,9 +2374,13 @@ namespace GeminiApprove
                 return DispatchFailure.Stale;
 
             TreeWalker walker = TreeWalker.ControlViewWalker;
+            AutomationElement doc = null;
+            ValuePattern vp = null;
+            IntPtr hwndPtr = new IntPtr(hwnd);
+            bool modifiedComposer = false;
             try
             {
-                if (!LiveDocumentMatchesScope(walker, composer, intent.Prompt.Scope.Conversation))
+                if (!LiveDocumentMatchesScope(walker, composer, expectedConv))
                     return DispatchFailure.Stale;
 
                 if (!composer.Current.IsEnabled) return DispatchFailure.Stale;
@@ -1923,27 +2391,202 @@ namespace GeminiApprove
                 if (HasLiveStopButtonNearComposer(walker, composer))
                     return DispatchFailure.Stale;
 
+                bool hasMcpTargets = intent.McpHandles != null && intent.McpHandles.Count > 0;
                 List<string> liveLines = ExtractLiveMarkdownLines(walker, anchor);
-                if (liveLines == null || liveLines.Count == 0 || !_policy.AutoContinue.MatchesContinuePrompt(liveLines))
+                if (liveLines == null || liveLines.Count == 0 || !_policy.AutoContinue.MatchesContinuePrompt(liveLines, hasMcpTargets))
                     return DispatchFailure.Stale;
 
                 object patObj;
                 if (!composer.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
                     return DispatchFailure.Rejected;
-                var vp = patObj as ValuePattern;
+                vp = patObj as ValuePattern;
                 if (vp == null) return DispatchFailure.Rejected;
 
-                vp.SetValue(intent.Message);
+                doc = FindAncestorDocument(walker, composer);
+
+                if (!hasMcpTargets)
+                {
+                    modifiedComposer = true;
+                    vp.SetValue(intent.Message);
+                }
+                else
+                {
+                    if (doc == null) return DispatchFailure.Stale;
+
+                    modifiedComposer = true;
+                    if (!EnsureComposerCharChannel(hwndPtr, composer, vp))
+                    {
+                        RollbackComposer(hwndPtr, doc, composer, vp);
+                        return DispatchFailure.Rejected;
+                    }
+
+                    int mountedCount = 0;
+                    bool pendingBootstrapAt = true;
+                    for (int hIdx = 0; hIdx < intent.McpHandles.Count; hIdx++)
+                    {
+                        string handle = AutoContinuePolicy.CleanMcpHandle(intent.McpHandles[hIdx]);
+                        if (string.IsNullOrEmpty(handle)) continue;
+
+                        if (!LiveDocumentMatchesScope(walker, composer, expectedConv) ||
+                            HasLiveStopButtonNearComposer(walker, composer))
+                        {
+                            RollbackComposer(hwndPtr, doc, composer, vp);
+                            return DispatchFailure.Stale;
+                        }
+
+                        bool alreadyTypedLeadingAt = pendingBootstrapAt;
+                        pendingBootstrapAt = false;
+                        for (int round = 0; round < 2; round++)
+                        {
+                            int beforeFeff = CountChar(GetValue(composer) ?? "", '\uFEFF');
+                            int typedChars = 1;
+                            if (!alreadyTypedLeadingAt)
+                            {
+                                string preVal = (GetValue(composer) ?? "").TrimEnd('\r', '\n');
+                                if (preVal.Length > 0 && !char.IsWhiteSpace(preVal[preVal.Length - 1]))
+                                {
+                                    PostChar(hwndPtr, ' ');
+                                    typedChars++;
+                                    Thread.Sleep(15);
+                                }
+                                PostChar(hwndPtr, '@');
+                            }
+                            alreadyTypedLeadingAt = false;
+
+                            string firstToken = AutoContinuePolicy.FirstFilterToken(handle);
+                            string remainder = "";
+                            if (handle.Length > firstToken.Length)
+                            {
+                                string rawRem = Regex.Replace(handle.Substring(firstToken.Length), @"[\s·•\-_:]+", " ").Trim();
+                                if (!string.IsNullOrEmpty(rawRem)) remainder = " " + rawRem;
+                            }
+                            if (!string.IsNullOrEmpty(firstToken))
+                            {
+                                PostString(hwndPtr, firstToken);
+                                typedChars += firstToken.Length;
+                            }
+
+                            AutomationElement matchedOption = null;
+                            string matchedTitle = "";
+                            bool sawAnyMention = false;
+                            bool typedRemainder = string.IsNullOrEmpty(remainder);
+
+                            for (int poll = 0; poll < 9; poll++)
+                            {
+                                Thread.Sleep(65);
+                                bool pollSawAny;
+                                matchedOption = FindMatchingMentionMenuItem(doc, handle, out matchedTitle, out pollSawAny);
+                                if (pollSawAny) sawAnyMention = true;
+                                if (matchedOption != null) break;
+
+                                if (!typedRemainder && poll == 2)
+                                {
+                                    PostString(hwndPtr, remainder);
+                                    typedChars += remainder.Length;
+                                    typedRemainder = true;
+                                }
+                            }
+
+                            bool chipMounted = false;
+                            if (matchedOption != null)
+                            {
+                                DispatchFailure? optFailure = DispatchFailure.Rejected;
+                                try { optFailure = InvokeElement(matchedOption); }
+                                catch { optFailure = DispatchFailure.Stale; }
+
+                                if (optFailure == null)
+                                {
+                                    for (int vPoll = 0; vPoll < 10; vPoll++)
+                                    {
+                                        Thread.Sleep(45);
+                                        string afterVal = GetValue(composer) ?? "";
+                                        if (CountChar(afterVal, '\uFEFF') > beforeFeff)
+                                        {
+                                            chipMounted = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (chipMounted)
+                            {
+                                mountedCount++;
+                                break;
+                            }
+
+                            PostVirtualKey(hwndPtr, VK_ESCAPE);
+                            Thread.Sleep(40);
+                            if (EraseTrailingUnmountedMention(hwndPtr, composer, beforeFeff, typedChars))
+                            {
+                                mountedCount++;
+                                break;
+                            }
+                            Thread.Sleep(30);
+
+                            if (round == 0 && !sawAnyMention)
+                            {
+                                try { composer.SetFocus(); } catch { }
+                                Thread.Sleep(40);
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+
+                    // Hard guarantee: never send plain "继续" without MCP capsules when MCPs are configured!
+                    if (mountedCount == 0 || CountChar(GetValue(composer) ?? "", '\uFEFF') == 0)
+                    {
+                        RollbackComposer(hwndPtr, doc, composer, vp);
+                        return DispatchFailure.Rejected;
+                    }
+
+                    if (HasOpenMentionMenu(doc))
+                    {
+                        PostVirtualKey(hwndPtr, VK_ESCAPE);
+                        Thread.Sleep(35);
+                    }
+
+                    if (!string.IsNullOrEmpty(intent.Message))
+                    {
+                        string preMsg = (GetValue(composer) ?? "").TrimEnd('\r', '\n');
+                        if (preMsg.Length > 0 && !char.IsWhiteSpace(preMsg[preMsg.Length - 1]))
+                        {
+                            PostChar(hwndPtr, ' ');
+                            Thread.Sleep(15);
+                        }
+                        PostString(hwndPtr, intent.Message);
+
+                        bool msgReady = false;
+                        for (int mPoll = 0; mPoll < 6; mPoll++)
+                        {
+                            Thread.Sleep(40);
+                            string curVal = GetValue(composer) ?? "";
+                            if (curVal.IndexOf(intent.Message, StringComparison.Ordinal) >= 0 &&
+                                CountChar(curVal, '\uFEFF') > 0)
+                            {
+                                msgReady = true;
+                                break;
+                            }
+                        }
+                        if (!msgReady)
+                        {
+                            RollbackComposer(hwndPtr, doc, composer, vp);
+                            return DispatchFailure.Rejected;
+                        }
+                    }
+                }
 
                 AutomationElement sendBtn = null;
                 Stopwatch waitSw = Stopwatch.StartNew();
-                Thread.Sleep(150);
+                Thread.Sleep(140);
 
-                while (waitSw.ElapsedMilliseconds <= 480)
+                while (waitSw.ElapsedMilliseconds <= 540)
                 {
-                    if (!LiveDocumentMatchesScope(walker, composer, intent.Prompt.Scope.Conversation))
+                    if (!LiveDocumentMatchesScope(walker, composer, expectedConv) ||
+                        HasLiveStopButtonNearComposer(walker, composer))
                     {
-                        try { vp.SetValue(""); } catch { }
+                        RollbackComposer(hwndPtr, doc, composer, vp);
                         return DispatchFailure.Stale;
                     }
 
@@ -1954,14 +2597,14 @@ namespace GeminiApprove
 
                 if (sendBtn == null)
                 {
-                    try { vp.SetValue(""); } catch { }
+                    RollbackComposer(hwndPtr, doc, composer, vp);
                     return DispatchFailure.Rejected;
                 }
 
                 DispatchFailure? invResult = InvokeElement(sendBtn);
                 if (invResult.HasValue)
                 {
-                    try { vp.SetValue(""); } catch { }
+                    RollbackComposer(hwndPtr, doc, composer, vp);
                     return invResult;
                 }
 
@@ -1969,10 +2612,12 @@ namespace GeminiApprove
             }
             catch (ElementNotAvailableException)
             {
+                if (modifiedComposer) RollbackComposer(hwndPtr, doc, composer, vp);
                 return DispatchFailure.Stale;
             }
             catch
             {
+                if (modifiedComposer) RollbackComposer(hwndPtr, doc, composer, vp);
                 return DispatchFailure.Rejected;
             }
         }
@@ -2182,9 +2827,13 @@ namespace GeminiApprove
                 }
                 if (iw.View.ContinuePrompt != null)
                 {
+                    var dumpMcps = new List<string>();
+                    if (_policy.AutoContinue.McpHandles != null) dumpMcps.AddRange(_policy.AutoContinue.McpHandles);
+                    if (_policy.AutoContinue.AutoDiscoverMcps && iw.View.ActiveMcpHandles != null) dumpMcps.AddRange(iw.View.ActiveMcpHandles);
+                    var previewIntent = new ContinueIntent(iw.View.ContinuePrompt, _policy.AutoContinue.Message, dumpMcps);
                     string contPreview = string.Join(" ", iw.View.ContinuePrompt.Body.Skip(Math.Max(0, iw.View.ContinuePrompt.Body.Count - 6)));
                     if (contPreview.Length > 140) contPreview = contPreview.Substring(contPreview.Length - 140);
-                    write("  [CONTINUE] msg=\"" + _policy.AutoContinue.Message + "\" tail=\"" + contPreview + "\"");
+                    write("  [CONTINUE] msg=\"" + previewIntent.DisplayText + "\" tail=\"" + contPreview + "\"");
                 }
             }
         }

@@ -67,6 +67,14 @@ if (-not (Test-Path $CfgDst)) {
             $autoProp.Value | Add-Member -Force -NotePropertyName 'maxMinRunSeconds' -NotePropertyValue 3600
             $cfgChanged = $true
         }
+        if ($null -eq $autoProp.Value.PSObject.Properties['mcpHandles']) {
+            $autoProp.Value | Add-Member -Force -NotePropertyName 'mcpHandles' -NotePropertyValue $defaultObj.autoContinue.mcpHandles
+            $cfgChanged = $true
+        }
+        if ($null -eq $autoProp.Value.PSObject.Properties['autoDiscoverMcps']) {
+            $autoProp.Value | Add-Member -Force -NotePropertyName 'autoDiscoverMcps' -NotePropertyValue $defaultObj.autoContinue.autoDiscoverMcps
+            $cfgChanged = $true
+        }
     }
 
     if ($cfgChanged) {

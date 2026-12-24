@@ -69,6 +69,12 @@
   "autoContinue": {
     "enabled": true,
     "message": "继续",
+    "mcpHandles": [
+      "Orbis MCC",
+      "Orbis WIN 9RVK58I9KJU",
+      "Orbis Workstation"
+    ],
+    "autoDiscoverMcps": true,
     "matchPhrases": [
       "步骤上限",
       "步数上限",

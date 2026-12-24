@@ -11,6 +11,15 @@ namespace GeminiApprove
         public bool Enabled = false;
         public string Message = "继续";
 
+        public List<string> McpHandles = new List<string>
+        {
+            "Orbis MCC",
+            "Orbis WIN 9RVK58I9KJU",
+            "Orbis Workstation"
+        };
+
+        public bool AutoDiscoverMcps = true;
+
         public List<string> MatchPhrases = new List<string>
         {
             "步骤上限", "步数上限", "步骤限制", "步数限制",
@@ -59,11 +68,23 @@ namespace GeminiApprove
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
         private static readonly Regex HumanPrerequisiteContinueRegex = new Regex(
-            @"(?:(?:然后|之后|完成后|开启后|打开后|勾选后|挂载后|授权后|配置后|重启后|连接后|登录后|修改后|设置后|安装后|启用后|添加后|刷新后)|(?:(?:打开|开启|勾选|挂载|启用|配置|设置|授权|连接|重启|安装|刷新)[^。！？\r\n]{0,36}?后)|\b(?:then|afterwards)\b|\bafter\s+[A-Za-z0-9_\-\s]{1,32}?\b)[\s，,]*?(?:请|直接|只需|再)*(?:回复|回一句|发送|输入|\breply\b|\bsay\b|\btype\b|\bsend\b)(?:[\s一句with]*?)[\s\""'“”「」『』`*]*?(?:继续|\bcontinue\b)[\s\""'“”「」『』`*]*",
+            @"(?:(?:然后|之后|完成后|开启后|打开后|勾选后|挂载后|授权后|配置后|重启后|连接后|登录后|修改后|设置后|安装后|启用后|添加后|刷新后)|(?:(?:打开|开启|勾选|挂载|启用|配置|设置|授权|连接|重启|安装|刷新)[^。！？\r\n]{0,36}?后)|\b(?:then|afterwards)\b|\bafter\s+[A-Za-z0-9_\-\s]{1,32}?\b)[\s，,]*?(?:请|直接|只需|再)*(?:回复|回一句|发送|输入|\breply\b|\bsay\b|\btype\b|\bsend\b)(?:[\s一句with]*?)[\s\""'“”「」『』`*]*?(?:@[A-Za-z0-9_\-\.:·•\u4e00-\u9fff ]{1,48}?[\s\""'“”「」『』`*]+)?(?:继续|\bcontinue\b)[\s\""'“”「」『』`*]*",
             RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
         private static readonly Regex MentionReplyContinueRegex = new Regex(
-            @"(?:请|直接|只需|再)*(?:回复|回一句|发送|输入|\breply\b|\bsay\b|\btype\b|\bsend\b)(?:[\s一句with]*?)[\s\""'“”「」『』`*]*@[A-Za-z0-9_\-\.\u4e00-\u9fff ]{1,48}?[\s\""'“”「」『』`*]+(?:继续|\bcontinue\b)",
+            @"(?:请|直接|只需|再)*(?:回复|回一句|发送|输入|\breply\b|\bsay\b|\btype\b|\bsend\b)(?:[\s一句with]*?)[\s\""'“”「」『』`*]*@[A-Za-z0-9_\-\.:·•\u4e00-\u9fff ]{1,48}?[\s\""'“”「」『』`*]+(?:继续|\bcontinue\b)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+        private static readonly Regex BuiltinNonMcpMentionRegex = new Regex(
+            @"^(?:google(?:\s*(?:workspace|flights|hotels|maps|drive|docs|sheets|slides|keep|tasks|calendar|photos|云端硬盘|文档|表格|幻灯片|日历|地图))?|youtube(?:\s*music)?|gmail|workspace|upload(?:\s*(?:files?|images?|&\s*tools))?|上传(?:文件|图片|和工具|文件和工具)?|task\s*mode|任务模式|对话模式|agent(?:\s*new)?|deep\s*research|深度研究|canvas|gems?|saved\s*info|monochrome|goldenhour|motionblur|bluehour|nighttime|mcp|mcps|handle|server|host|主机名|扩展|工具)$",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+        private static readonly Regex McpNormalizeSeparatorRegex = new Regex(
+            @"[\s·•\-_:]+",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex McpLikelyCustomNameRegex = new Regex(
+            @"^(?:orbis\s+[A-Za-z0-9_\- ]{2,40}|[A-Za-z0-9_\-\u4e00-\u9fff ]{2,36}\s+mcp)$",
             RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
         private static readonly Regex LimitReasonRegex = new Regex(
@@ -131,17 +152,220 @@ namespace GeminiApprove
             return s.Substring(s.Length - maxChars);
         }
 
-        private static string SanitizeContinueText(string raw)
+        public bool HasConfiguredMcpHandles
+        {
+            get { return McpHandles != null && McpHandles.Count > 0; }
+        }
+
+        public static string CleanMcpHandle(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            string s = raw.Replace("\uFEFF", "").Replace('\u00a0', ' ').Trim();
+            while (s.StartsWith("@", StringComparison.Ordinal)) s = s.Substring(1).TrimStart();
+            if (s.Length == 0 || s.IndexOf('\r') >= 0 || s.IndexOf('\n') >= 0) return "";
+            s = Regex.Replace(s, @"\s+", " ").Trim();
+            if (s.Length < 2 || s.Length > 96) return "";
+            return s;
+        }
+
+        public static string NormalizeMcpKey(string raw)
+        {
+            string clean = CleanMcpHandle(raw);
+            if (string.IsNullOrEmpty(clean)) return "";
+            return McpNormalizeSeparatorRegex.Replace(clean, " ").Trim().ToLowerInvariant();
+        }
+
+        public static bool IsBuiltinNonMcpMention(string raw)
+        {
+            string clean = CleanMcpHandle(raw);
+            if (string.IsNullOrEmpty(clean)) return true;
+            string norm = NormalizeMcpKey(clean);
+            return string.IsNullOrEmpty(norm) ||
+                   BuiltinNonMcpMentionRegex.IsMatch(clean) ||
+                   BuiltinNonMcpMentionRegex.IsMatch(norm);
+        }
+
+        public static string FirstFilterToken(string rawHandle)
+        {
+            string clean = CleanMcpHandle(rawHandle);
+            if (string.IsNullOrEmpty(clean)) return "";
+            int splitIdx = clean.IndexOfAny(new[] { ' ', '-', '_', ':', '·', '•', '.' });
+            string token = splitIdx > 0 ? clean.Substring(0, splitIdx).Trim() : clean;
+            return string.IsNullOrEmpty(token) ? clean : token;
+        }
+
+        public static string ExtractMentionOptionTitle(string rawMenuItemName)
+        {
+            if (string.IsNullOrEmpty(rawMenuItemName)) return "";
+            string[] lines = rawMenuItemName.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            string firstLine = "";
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string candidate = lines[i].Replace("\uFEFF", "").Trim();
+                if (candidate.Length > 0)
+                {
+                    firstLine = candidate;
+                    break;
+                }
+            }
+            if (string.IsNullOrEmpty(firstLine)) return "";
+            int commaIdx = firstLine.IndexOfAny(new[] { ',', '，' });
+            string head = commaIdx > 0 ? firstLine.Substring(0, commaIdx) : firstLine;
+            return CleanMcpHandle(head);
+        }
+
+        public static int FindMatchingMcpOptionIndex(IList<string> optionNames, string targetHandle)
+        {
+            if (optionNames == null || optionNames.Count == 0) return -1;
+            string targetKey = NormalizeMcpKey(targetHandle);
+            if (string.IsNullOrEmpty(targetKey)) return -1;
+
+            for (int i = 0; i < optionNames.Count; i++)
+            {
+                string title = ExtractMentionOptionTitle(optionNames[i]);
+                if (string.IsNullOrEmpty(title) || IsBuiltinNonMcpMention(title)) continue;
+                if (string.Equals(NormalizeMcpKey(title), targetKey, StringComparison.Ordinal))
+                    return i;
+            }
+
+            return -1;
+        }
+
+        private static bool IsMentionRightBoundaryChar(char c)
+        {
+            if (char.IsWhiteSpace(c)) return true;
+            if (c >= '\u4e00' && c <= '\u9fff') return true;
+            return c == ',' || c == '，' || c == '.' || c == '。' || c == '!' || c == '！' ||
+                   c == '?' || c == '？' || c == ':' || c == '：' || c == ';' || c == '；' ||
+                   c == ')' || c == '）' || c == ']' || c == '】' || c == '”' || c == '"' ||
+                   c == '」' || c == '』' || c == '…';
+        }
+
+        public static List<string> FilterVerifiedUserQueryMcpChips(IList<string> rawChipCandidates, IList<string> screenReaderLabels)
+        {
+            var verified = new List<string>();
+            if (rawChipCandidates == null || rawChipCandidates.Count == 0 ||
+                screenReaderLabels == null || screenReaderLabels.Count == 0)
+            {
+                return verified;
+            }
+
+            var normalizedSr = new List<string>();
+            var claimedAtOffsets = new List<HashSet<int>>();
+            for (int i = 0; i < screenReaderLabels.Count; i++)
+            {
+                string sr = Regex.Replace(NormalizeTextForMatch(screenReaderLabels[i] ?? ""), @"\s+", " ");
+                normalizedSr.Add(sr);
+                claimedAtOffsets.Add(new HashSet<int>());
+            }
+
+            // Evaluate longest chip candidates first so "@Orbis MCC" claims its '@' offset before a shorter prose token "Orbis".
+            var indexed = new List<Tuple<int, string, string>>();
+            for (int i = 0; i < rawChipCandidates.Count; i++)
+            {
+                string raw = rawChipCandidates[i];
+                if (string.IsNullOrEmpty(raw)) continue;
+                string trimmedRaw = raw.Replace("\uFEFF", "").Trim();
+                if (trimmedRaw.Length < 2 || trimmedRaw.Length > 80 || trimmedRaw.StartsWith("@", StringComparison.Ordinal))
+                    continue;
+                string clean = CleanMcpHandle(trimmedRaw);
+                if (string.IsNullOrEmpty(clean) || IsBuiltinNonMcpMention(clean))
+                    continue;
+                indexed.Add(Tuple.Create(i, trimmedRaw, clean));
+            }
+
+            var byLengthDesc = indexed
+                .OrderByDescending(t => t.Item3.Length)
+                .ThenBy(t => t.Item1)
+                .ToList();
+
+            var acceptedIndices = new HashSet<int>();
+            for (int c = 0; c < byLengthDesc.Count; c++)
+            {
+                int origIdx = byLengthDesc[c].Item1;
+                string clean = byLengthDesc[c].Item3;
+                string needle = "@" + clean;
+                bool matched = false;
+
+                for (int sIdx = 0; sIdx < normalizedSr.Count && !matched; sIdx++)
+                {
+                    string sr = normalizedSr[sIdx];
+                    if (string.IsNullOrEmpty(sr)) continue;
+                    int pos = sr.IndexOf(needle, StringComparison.OrdinalIgnoreCase);
+                    while (pos >= 0)
+                    {
+                        bool leftOk = pos == 0 || char.IsWhiteSpace(sr[pos - 1]) ||
+                                      sr[pos - 1] == '“' || sr[pos - 1] == '"' ||
+                                      sr[pos - 1] == '「' || sr[pos - 1] == '(' ||
+                                      sr[pos - 1] == '（';
+                        int endPos = pos + needle.Length;
+                        bool rightOk = endPos == sr.Length || IsMentionRightBoundaryChar(sr[endPos]);
+                        if (leftOk && rightOk && !claimedAtOffsets[sIdx].Contains(pos))
+                        {
+                            claimedAtOffsets[sIdx].Add(pos);
+                            matched = true;
+                            break;
+                        }
+                        pos = sr.IndexOf(needle, pos + 1, StringComparison.OrdinalIgnoreCase);
+                    }
+
+                    if (!matched)
+                    {
+                        string srTrim = sr.TrimEnd();
+                        if ((srTrim.EndsWith("…", StringComparison.Ordinal) || srTrim.EndsWith("...", StringComparison.Ordinal)) &&
+                            clean.Length <= 44 &&
+                            McpLikelyCustomNameRegex.IsMatch(clean))
+                        {
+                            matched = true;
+                        }
+                    }
+                }
+
+                if (matched)
+                {
+                    acceptedIndices.Add(origIdx);
+                }
+            }
+
+            var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int c = 0; c < indexed.Count; c++)
+            {
+                if (!acceptedIndices.Contains(indexed[c].Item1)) continue;
+                string clean = indexed[c].Item3;
+                string key = NormalizeMcpKey(clean);
+                if (!string.IsNullOrEmpty(key) && seenKeys.Add(key))
+                {
+                    verified.Add(clean);
+                }
+            }
+            return verified;
+        }
+
+        public static bool IsVerifiedUserQueryMcpChip(string rawChipText, IList<string> screenReaderLabels)
+        {
+            if (string.IsNullOrEmpty(rawChipText)) return false;
+            return FilterVerifiedUserQueryMcpChips(new[] { rawChipText }, screenReaderLabels).Count > 0;
+        }
+
+        private static string SanitizeContinueText(string raw, bool allowMcpMentionReply)
         {
             if (string.IsNullOrEmpty(raw)) return "";
             string s = NonReplyQuotedLiteralRegex.Replace(raw, " ");
             s = MetaFeatureMentionRegex.Replace(s, " ");
-            s = MentionReplyContinueRegex.Replace(s, " ");
             s = HumanPrerequisiteContinueRegex.Replace(s, " ");
+            if (!allowMcpMentionReply)
+            {
+                s = MentionReplyContinueRegex.Replace(s, " ");
+            }
             return s;
         }
 
         public bool MatchesContinuePrompt(IList<string> lines)
+        {
+            return MatchesContinuePrompt(lines, HasConfiguredMcpHandles);
+        }
+
+        public bool MatchesContinuePrompt(IList<string> lines, bool canAttachMcp)
         {
             if (!Enabled || lines == null || lines.Count == 0) return false;
 
@@ -152,7 +376,7 @@ namespace GeminiApprove
 
             // 1. Require a genuine step / turn / tool-call / output-length limit reason in the closing 1000 chars.
             //    Bare "然后回复“继续”" / "打开后直接回复“继续”" instructions waiting on user actions have no limit reason.
-            string limitWindow = SanitizeContinueText(TailSlice(trimmed, 1000));
+            string limitWindow = SanitizeContinueText(TailSlice(trimmed, 1000), canAttachMcp);
             string limitSpace = Regex.Replace(limitWindow, @"\s+", " ").Trim();
             string limitCompact = CollapseCjkInlineBreaks(limitWindow);
             string limitAsciiQuotes = limitCompact.Replace('“', '"').Replace('”', '"');
@@ -180,8 +404,21 @@ namespace GeminiApprove
             }
             if (!hasLimitReason) return false;
 
-            // 2. Require an active, non-prerequisite, non-@MCP continuation cue in the closing 360 chars.
-            string sanitized = SanitizeContinueText(TailSlice(trimmed, 360));
+            // 2. Require an active, non-prerequisite continuation cue in the closing 360 chars.
+            return HasContinuationCueInTail(trimmed, canAttachMcp);
+        }
+
+        public static bool HasPlainContinuationCue(IList<string> lines)
+        {
+            if (lines == null || lines.Count == 0) return false;
+            string rawJoined = NormalizeTextForMatch(string.Join("\n", lines));
+            if (string.IsNullOrWhiteSpace(rawJoined)) return false;
+            return HasContinuationCueInTail(rawJoined.Trim(), false);
+        }
+
+        private static bool HasContinuationCueInTail(string trimmed, bool canAttachMcp)
+        {
+            string sanitized = SanitizeContinueText(TailSlice(trimmed, 360), canAttachMcp);
             string spaceJoined = Regex.Replace(sanitized, @"\s+", " ").Trim();
             string cjkCompact = CollapseCjkInlineBreaks(sanitized);
 
@@ -545,24 +782,71 @@ namespace GeminiApprove
     {
         public ContinuePrompt Prompt { get; private set; }
         public string Message { get; private set; }
+        public List<string> McpHandles { get; private set; }
+        private readonly string _mcpJoined;
 
-        public ContinueIntent(ContinuePrompt prompt, string message)
+        public ContinueIntent(ContinuePrompt prompt, string message, IEnumerable<string> mcpHandles = null)
         {
             Prompt = prompt;
             Message = message ?? "";
+            McpHandles = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (mcpHandles != null)
+            {
+                foreach (string raw in mcpHandles)
+                {
+                    string clean = AutoContinuePolicy.CleanMcpHandle(raw);
+                    string key = AutoContinuePolicy.NormalizeMcpKey(clean);
+                    if (!string.IsNullOrEmpty(clean) &&
+                        !string.IsNullOrEmpty(key) &&
+                        !AutoContinuePolicy.IsBuiltinNonMcpMention(clean) &&
+                        seen.Add(key))
+                    {
+                        McpHandles.Add(clean);
+                    }
+                }
+            }
+            _mcpJoined = string.Join("\u001f", McpHandles);
+        }
+
+        public string DisplayText
+        {
+            get
+            {
+                if (McpHandles == null || McpHandles.Count == 0) return Message;
+                var sb = new StringBuilder();
+                for (int i = 0; i < McpHandles.Count; i++)
+                {
+                    if (i > 0) sb.Append(' ');
+                    sb.Append('@').Append(McpHandles[i]);
+                }
+                if (!string.IsNullOrEmpty(Message))
+                {
+                    sb.Append(' ').Append(Message);
+                }
+                return sb.ToString();
+            }
         }
 
         public bool Equals(ContinueIntent other)
         {
             if (ReferenceEquals(other, null)) return false;
-            return Prompt == other.Prompt && string.Equals(Message, other.Message, StringComparison.Ordinal);
+            return Prompt == other.Prompt &&
+                   string.Equals(Message, other.Message, StringComparison.Ordinal) &&
+                   string.Equals(_mcpJoined, other._mcpJoined, StringComparison.Ordinal);
         }
 
         public override bool Equals(object obj) { return Equals(obj as ContinueIntent); }
 
         public override int GetHashCode()
         {
-            unchecked { return ((Prompt != null ? Prompt.GetHashCode() : 0) * 397) ^ Message.GetHashCode(); }
+            unchecked
+            {
+                int h = Prompt != null ? Prompt.GetHashCode() : 0;
+                h = (h * 397) ^ Message.GetHashCode();
+                h = (h * 397) ^ _mcpJoined.GetHashCode();
+                return h;
+            }
         }
 
         public static bool operator ==(ContinueIntent a, ContinueIntent b)
@@ -602,6 +886,7 @@ namespace GeminiApprove
         public bool IsGenerating { get; set; }
         public bool HasHumanPrompt { get; set; }
         public ContinuePrompt ContinuePrompt { get; set; }
+        public List<string> ActiveMcpHandles { get; set; }
 
         public Scope Scope
         {
@@ -1128,6 +1413,7 @@ namespace GeminiApprove
             bool hasHumanPrompt = false;
             ContinuePrompt continuePrompt = null;
             int? continueAnchorKey = null;
+            List<string> activeMcpHandles = new List<string>();
 
             if (!string.IsNullOrEmpty(currentSelection))
             {
@@ -1244,11 +1530,18 @@ namespace GeminiApprove
                     {
                         int anchorKey;
                         List<string> assistantLines = ExtractLatestAssistantReplyFromHistory(chatHistoryNode, policy, out anchorKey);
-                        if (assistantLines != null && assistantLines.Count > 0 &&
-                            policy.AutoContinue.MatchesContinuePrompt(assistantLines))
+                        if (assistantLines != null && assistantLines.Count > 0)
                         {
-                            continuePrompt = new ContinuePrompt(scope, assistantLines);
-                            continueAnchorKey = anchorKey;
+                            List<string> discoveredMcps = policy.AutoContinue.AutoDiscoverMcps
+                                ? ExtractActiveMcpHandlesFromHistory(chatHistoryNode)
+                                : new List<string>();
+                            bool canAttachMcp = policy.AutoContinue.HasConfiguredMcpHandles || discoveredMcps.Count > 0;
+                            if (policy.AutoContinue.MatchesContinuePrompt(assistantLines, canAttachMcp))
+                            {
+                                continuePrompt = new ContinuePrompt(scope, assistantLines);
+                                continueAnchorKey = anchorKey;
+                                activeMcpHandles = discoveredMcps;
+                            }
                         }
                     }
                 }
@@ -1266,7 +1559,8 @@ namespace GeminiApprove
                     Cards = cards,
                     IsGenerating = isGenerating,
                     HasHumanPrompt = hasHumanPrompt,
-                    ContinuePrompt = continuePrompt
+                    ContinuePrompt = continuePrompt,
+                    ActiveMcpHandles = activeMcpHandles
                 },
                 ComposerKey = composer != null ? (int?)composer.Key : null,
                 SendButtonKey = sendButton != null ? (int?)sendButton.Key : null,
@@ -1276,6 +1570,74 @@ namespace GeminiApprove
             foreach (RowCandidate r in uniqueRows) result.RowKeys[r.Row.Id] = r.Key;
             result.ApprovalKeys = bindings;
             return result;
+        }
+
+        public static List<string> ExtractActiveMcpHandlesFromHistory(InterfaceNode chatHistory)
+        {
+            var found = new List<string>();
+            if (chatHistory == null) return found;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            Action<InterfaceNode> collectFromQuery = uq =>
+            {
+                var srLabels = new List<string>();
+                var chipCandidates = new List<string>();
+                Action<InterfaceNode, bool> walkUq = null;
+                walkUq = (n, parentHidden) =>
+                {
+                    if (n == null) return;
+                    string cls = n.ClassName ?? "";
+                    bool selfHidden = parentHidden ||
+                                      IsVisuallyHiddenClassName(cls) ||
+                                      cls.IndexOf("screen-reader-user-query-label", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (string.Equals(n.ControlType, "Text", StringComparison.Ordinal) && !string.IsNullOrEmpty(n.Name))
+                    {
+                        if (selfHidden) srLabels.Add(n.Name);
+                        else chipCandidates.Add(n.Name);
+                    }
+                    for (int i = 0; i < n.Children.Count; i++)
+                    {
+                        walkUq(n.Children[i], selfHidden);
+                    }
+                };
+                walkUq(uq, false);
+
+                List<string> verifiedQueryChips = AutoContinuePolicy.FilterVerifiedUserQueryMcpChips(chipCandidates, srLabels);
+                for (int i = 0; i < verifiedQueryChips.Count; i++)
+                {
+                    string clean = verifiedQueryChips[i];
+                    string key = AutoContinuePolicy.NormalizeMcpKey(clean);
+                    if (!string.IsNullOrEmpty(clean) && !string.IsNullOrEmpty(key) && seen.Add(key))
+                    {
+                        found.Add(clean);
+                    }
+                }
+            };
+
+            Action<InterfaceNode, int> scan = null;
+            scan = (node, depth) =>
+            {
+                if (node == null || depth > 8) return;
+                string cls = node.ClassName ?? "";
+                if (IsResponseContainerNode(cls) ||
+                    IsAssistantMarkdownNode(node.AutomationId, cls) ||
+                    IsThinkingClassName(cls) ||
+                    IsVisuallyHiddenClassName(cls))
+                {
+                    return;
+                }
+                if (IsUserQueryNode(node.AutomationId, cls))
+                {
+                    collectFromQuery(node);
+                    return;
+                }
+                for (int i = node.Children.Count - 1; i >= 0; i--)
+                {
+                    scan(node.Children[i], depth + 1);
+                }
+            };
+            scan(chatHistory, 0);
+            return found;
         }
 
         public static List<string> ExtractLatestAssistantReplyFromHistory(InterfaceNode chatHistory, LabelPolicy policy, out int anchorKey)
